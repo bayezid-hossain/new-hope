@@ -6,7 +6,18 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { bearer, emailOTP, organization, twoFactor } from "better-auth/plugins"
 import { sendEmail } from "./email"
 
+// The organization plugin stays registered because its tables (organization, member) are part of
+// the schema, but the app manages organizations through its own tRPC routers and never calls
+// better-auth's organization HTTP endpoints. Those endpoints let any signed-in user write rows
+// (e.g. /organization/create inserted an organization before failing on the uppercase role enum),
+// so every one of them is switched off. Server-side auth.api calls are unaffected.
+const organizationPlugin = organization()
+const disabledOrganizationPaths = Object.values(organizationPlugin.endpoints)
+    .map((endpoint) => endpoint.path)
+    .filter((path): path is string => typeof path === "string")
+
 export const auth = betterAuth({
+    disabledPaths: disabledOrganizationPaths,
     database: drizzleAdapter(db, {
         provider: "pg",
         schema: {
@@ -76,19 +87,29 @@ export const auth = betterAuth({
     rateLimit: {
         window: 600, // 10 minutes
         max: 100, // 100 requests per 10 minutes (global)
+        // Rules match the exact request path (or a "*" wildcard), so they must name the real
+        // endpoints: the previous "/sign-in" and "/sign-up" keys never matched anything.
         customRules: {
-            "/sign-in": {
+            "/sign-in/email": {
                 window: 600,
-                max: 5, // 5 login attempts per 10 minutes
+                max: 5, // 5 password login attempts per 10 minutes per IP
             },
-            "/sign-up": {
+            "/sign-up/email": {
                 window: 600,
-                max: 3, // 3 signup attempts per 10 minutes
+                max: 3, // 3 signup attempts per 10 minutes per IP
             }
         }
     },
+    advanced: {
+        ipAddress: {
+            // Vercel sets x-real-ip to the client address. better-auth 1.7 only trusts a
+            // single-entry x-forwarded-for, and without a usable IP every user would share
+            // one rate-limit bucket, so read x-real-ip first.
+            ipAddressHeaders: ["x-real-ip", "x-forwarded-for"],
+        },
+    },
     plugins: [
-        organization(),
+        organizationPlugin,
         twoFactor({
             otpOptions: {
                 async sendOTP({ user, otp }) {
