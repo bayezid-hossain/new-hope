@@ -10,10 +10,12 @@ import { aiPresentationRouter } from "./ai-presentation";
 
 const callAiWithFallback = async (groq: Groq, messages: any[]) => {
     // Fallback Model List (Order of preference)
-    const MODELS = ['meta-llama/llama-4-scout-17b-16e-instruct',
-        "llama-3.3-70b-versatile",
-        "mixtral-8x7b-32768",
-        "gemma2-9b-it"
+    // Models this Groq key can use (checked against /openai/v1/models). The previous list
+    // (llama-4-scout, llama-3.3-70b, mixtral, gemma2) is retired, so every AI call failed.
+    const MODELS = [
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
     ];
 
     let lastError = null;
