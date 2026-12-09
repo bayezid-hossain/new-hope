@@ -1,8 +1,9 @@
 import { TRPCError } from "@trpc/server";
 import { sql } from "drizzle-orm";
 
-/** "text" / "image" are the daily uses; "*_try" count every attempt (kind is free text in ai_usage). */
-export type AiKind = "text" | "image" | "text_try" | "image_try";
+/** "text" / "image" / "vision" are the daily uses; "*_try" count every attempt (kind is free text in ai_usage). */
+export type UseKind = "text" | "image" | "vision";
+export type AiKind = UseKind | `${UseKind}_try`;
 type Db = { execute: (q: any) => Promise<any> };
 
 /** Asia/Dhaka (UTC+6, no DST) calendar day as YYYY-MM-DD. */
@@ -28,11 +29,11 @@ export async function refundUse(db: Db, userId: string, kind: AiKind, day: strin
 }
 
 /** Today's used counts. */
-export async function usage(db: Db, userId: string): Promise<{ text: number; image: number }> {
+export async function usage(db: Db, userId: string): Promise<{ text: number; image: number; vision: number }> {
     const r = await db.execute(sql`SELECT kind, count FROM ai_usage WHERE user_id = ${userId} AND day = ${dhakaDay()}`);
     const rows = rowsOf<{ kind: string; count: number }>(r);
     const of = (k: string) => Number(rows.find((x) => x.kind === k)?.count ?? 0);
-    return { text: of("text"), image: of("image") };
+    return { text: of("text"), image: of("image"), vision: of("vision") };
 }
 
 // Attempts per day, refunded or not: 3x the daily limit. Stops a client from looping on provider failures
@@ -44,7 +45,7 @@ const TRY_FACTOR = 3;
  * The use is refunded when the provider failed (API error, network, timeout: Error("AI_BUSY") or anything unexpected),
  * not when the model answered with invalid output (Error("AI_INVALID")): those tokens were spent.
  */
-export async function withUse<T>(db: Db, userId: string, kind: "text" | "image", limit: number, fn: () => Promise<T>): Promise<T> {
+export async function withUse<T>(db: Db, userId: string, kind: UseKind, limit: number, fn: () => Promise<T>): Promise<T> {
     const limitHit = () => new TRPCError({ code: "TOO_MANY_REQUESTS", message: "AI_LIMIT" });
     if (!(await takeUse(db, userId, `${kind}_try`, limit * TRY_FACTOR))) throw limitHit();
     const day = await takeUse(db, userId, kind, limit);

@@ -12,7 +12,7 @@ export type GroqUsage = { model: string; promptTokens: number; completionTokens:
 const reasoningFor = (model: string) => (model.startsWith("qwen/") ? "none" : "low");
 
 // Models sometimes wrap JSON in fences or leave a <think> block in the content.
-const cleanJsonText = (s: string) =>
+export const cleanJsonText = (s: string) =>
     s.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "").trim();
 
 /**

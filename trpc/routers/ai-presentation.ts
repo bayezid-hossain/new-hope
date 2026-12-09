@@ -1,9 +1,10 @@
 import { member } from "@/db/schema";
 import { callGroqJSON, type Msg } from "@/lib/ai/groq-json";
 import { generateFluxImage } from "@/lib/ai/flux";
+import { callVisionTable, checkVisionImage } from "@/lib/ai/vision-table";
 import { imagePrompt, systemPrompt, type Lang } from "@/lib/ai/presentation-prompts";
 import { AI_BUDGET, finishDraft, finishInsights, finishRewrite, prepareDraft, prepareInsights, prepareRewrite } from "@/lib/ai/presentation-requests";
-import { dhakaDay, usage, withUse as withQuota } from "@/lib/ai/quota";
+import { dhakaDay, usage, withUse as withQuota, type UseKind } from "@/lib/ai/quota";
 import { createRedactor } from "@/lib/ai/redact";
 import { and, eq } from "drizzle-orm";
 import Groq from "groq-sdk";
@@ -12,12 +13,20 @@ import { createTRPCRouter, proProcedure } from "../init";
 
 const TEXT_LIMIT = Number(process.env.AI_TEXT_DAILY ?? 20);
 const IMAGE_LIMIT = Number(process.env.AI_IMAGE_DAILY ?? 5);
+const VISION_LIMIT = Number(process.env.AI_VISION_DAILY ?? 10);
+const LIMITS: Record<UseKind, number> = { text: TEXT_LIMIT, image: IMAGE_LIMIT, vision: VISION_LIMIT };
 
 type Ctx = { db: any; user: { id: string } };
 
 /** Takes an attempt and a daily use, runs `fn`; see withUse in lib/ai/quota. Errors: AI_LIMIT (429) or AI_BUSY (503). */
-const withUse = <T>(ctx: Ctx, kind: "text" | "image", fn: () => Promise<T>) =>
-    withQuota(ctx.db, ctx.user.id, kind, kind === "text" ? TEXT_LIMIT : IMAGE_LIMIT, fn);
+const withUse = <T>(ctx: Ctx, kind: UseKind, fn: () => Promise<T>) => withQuota(ctx.db, ctx.user.id, kind, LIMITS[kind], fn);
+
+const cloudflare = () => {
+    const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+    const token = process.env.CLOUDFLARE_AI_TOKEN;
+    if (!accountId || !token) throw new Error("Cloudflare AI is not configured");
+    return { accountId, token };
+};
 
 /** The officer's organization name, from an ACTIVE membership only (else none). Never hardcoded. */
 async function orgNameOf(ctx: Ctx): Promise<string> {
@@ -82,6 +91,7 @@ export const aiPresentationRouter = createTRPCRouter({
         return {
             text: { used: used.text, limit: TEXT_LIMIT },
             image: { used: used.image, limit: IMAGE_LIMIT },
+            vision: { used: used.vision, limit: VISION_LIMIT },
         };
     }),
 
@@ -134,11 +144,22 @@ export const aiPresentationRouter = createTRPCRouter({
         }))
         .mutation(({ ctx, input }) =>
             withUse(ctx, "image", async () => {
-                const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
-                const token = process.env.CLOUDFLARE_AI_TOKEN;
-                if (!accountId || !token) throw new Error("Cloudflare AI is not configured");
-                const jpegBase64 = await generateFluxImage(imagePrompt(createRedactor().text(input.prompt), input.style, input.shape), { accountId, token });
+                const jpegBase64 = await generateFluxImage(imagePrompt(createRedactor().text(input.prompt), input.style, input.shape), cloudflare());
                 return { jpegBase64 };
             }),
         ),
+
+    // Table from a photo (e.g. a farm register). The image goes to Cloudflare as is: the officer's own data comes back
+    // unmasked (phone numbers included) and nothing from the image or the reply is logged.
+    // Size and type are checked (BAD_REQUEST AI_TOO_LARGE / AI_BAD_IMAGE) before a use is taken.
+    tableFromPhoto: proProcedure
+        .input(z.object({
+            imageBase64: z.string().min(16).max(4_000_000), // the real cap (1.5 MB of base64) is AI_TOO_LARGE below
+            lang,
+            hint: z.object({ headers: z.array(z.string().trim().max(60)).min(1).max(12).optional() }).optional(),
+        }))
+        .mutation(({ ctx, input }) => {
+            const img = checkVisionImage(input.imageBase64);
+            return withUse(ctx, "vision", () => callVisionTable(img.base64, input.hint, { ...cloudflare(), lang: input.lang, mime: img.mime }));
+        }),
 });

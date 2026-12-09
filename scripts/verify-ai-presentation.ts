@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { callGroqJSON } from "../lib/ai/groq-json";
 import { generateFluxImage } from "../lib/ai/flux";
+import { VISION_CAPS, VISION_MODELS, callVisionTable, checkVisionImage } from "../lib/ai/vision-table";
 import { dhakaDay, refundUse, takeUse, withUse } from "../lib/ai/quota";
 import { PHONE_HEAD, createRedactor, dropPhoneColumns } from "../lib/ai/redact";
 import { keepGroundedBullets, slideNumbers } from "../lib/ai/number-check";
@@ -207,6 +208,110 @@ import { AI_BUDGET, finishDraft, finishInsights, finishRewrite, prepareDraft, pr
         assert.equal(res.slides.length, 1);
         assert.equal(res.slides[0].bullets.length, 1);
         assert.ok(res.slides[0].bullets[0].text.length <= 160);
+    }
+    // 8. table from photo (Cloudflare vision)
+    {
+        const JPEG = "/9j/" + "A".repeat(200);
+        type Reply = { status?: number; result?: any; throws?: boolean; delayMs?: number };
+        const seen: { url: string; body: any }[] = [];
+        const cf = (replies: Record<string, Reply[]>) => (async (url: string, init: any) => {
+            const model = url.split("/ai/run/")[1];
+            seen.push({ url, body: JSON.parse(init.body), ...{ auth: init.headers.Authorization } } as any);
+            const r = replies[model]?.shift() ?? { status: 500 };
+            if (r.delayMs) await new Promise((res, rej) => { const t = setTimeout(res, r.delayMs); init.signal?.addEventListener("abort", () => { clearTimeout(t); rej(new Error("aborted")); }); });
+            if (r.throws) throw new Error("network");
+            const status = r.status ?? 200;
+            return { ok: status < 300, status, json: async () => ({ success: status < 300, result: r.result ?? {}, errors: status < 300 ? [] : [{ code: 3040, message: "Capacity" }] }) };
+        }) as any;
+        const [m1, m2] = VISION_MODELS;
+        const o = (f: any, extra: any = {}) => ({ accountId: "acc", token: "tok", fetch: f, ...extra });
+
+        // request shape: first model, bearer token, chat messages with the image as a data URI
+        seen.length = 0;
+        const fenced = "```json\n{\"rows\":[[\"Farm\",\"Qty\"],[\"Karim\",\"4,000\"]]}\n```";
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: fenced } }] }))), { rows: [["Farm", "Qty"], ["Karim", "4,000"]] });
+        assert.equal(seen[0].url, `https://api.cloudflare.com/client/v4/accounts/acc/ai/run/${m1}`);
+        assert.equal((seen[0] as any).auth, "Bearer tok");
+        const content = seen[0].body.messages.at(-1).content;
+        assert.equal(content.find((c: any) => c.type === "image_url").image_url.url, "data:image/jpeg;base64," + JPEG);
+        assert.match(content.find((c: any) => c.type === "text").text, /"rows"/);
+        assert.equal(seen[0].body.temperature, 0);
+        assert.deepEqual(VISION_MODELS, ["@cf/qwen/qwen3.8-27b", "@cf/meta/llama-4-scout-17b-16e-instruct"]);
+        assert.deepEqual(seen[0].body.chat_template_kwargs, { enable_thinking: false }); // qwen: no reasoning
+        seen.length = 0;
+        await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ status: 500 }], [m2]: [{ result: { response: "{\"rows\":[[\"A\"]]}" } }] })));
+        assert.equal(seen[1].body.chat_template_kwargs, undefined);
+        // Bangla kept as written, NFC-normalized (ড় may arrive as ড + nukta)
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: { rows: [["এলাকা"], ["ফুলবাড়িয়া"], ["৪,০০০"]] } } }] }))),
+            { rows: [["এলাকা"], ["ফুলবাড়িয়া"], ["৪,০০০"]] });
+
+        // the reply may already be parsed JSON, or OpenAI-shaped; <think> blocks stripped
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: { rows: [["A"], ["1"]] } } }] }))), { rows: [["A"], ["1"]] });
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { choices: [{ message: { content: "<think>hmm</think>{\"rows\":[[\"A\"]]}" } }] } }] }))), { rows: [["A"]] });
+
+        // normalized: numbers and nulls to strings, ragged rows padded, empty rows dropped, caps applied
+        const messy = { rows: [["Name", "Qty", "Area"], ["Karim", 4000, null], [], ["", " ", ""], ["Rahim"], ["  Salma  ", "x".repeat(250), "c", "extra"]] };
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: messy } }] }))),
+            { rows: [["Name", "Qty", "Area", ""], ["Karim", "4000", "", ""], ["Rahim", "", "", ""], ["Salma", "x".repeat(200), "c", "extra"]] });
+        const huge = { rows: Array.from({ length: 80 }, (_, i) => Array.from({ length: 15 }, (_, j) => `${i}.${j}`)) };
+        const capped = await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: huge } }] })));
+        assert.equal(capped.rows.length, VISION_CAPS.rows);
+        assert.ok(capped.rows.every((r) => r.length === VISION_CAPS.cols));
+        assert.deepEqual(VISION_CAPS, { rows: 60, cols: 12, cellChars: 200, imageChars: 1_500_000 });
+        // no table: empty rows, not an error
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: "{\"rows\":[]}" } }] }))), { rows: [] });
+
+        // fallback: provider error, network error or unusable output on the first model -> second model
+        for (const first of [{ status: 500 }, { throws: true }, { result: { response: "{\"rows\":[\"a,b\",\"c,d\"]}" } }, { result: { response: "sorry, no JSON" } }] as Reply[]) {
+            seen.length = 0;
+            assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [first], [m2]: [{ result: { response: "{\"rows\":[[\"ok\"]]}" } }] }))), { rows: [["ok"]] });
+            assert.deepEqual(seen.map((s) => s.url.split("/ai/run/")[1]), [m1, m2]);
+        }
+        await assert.rejects(callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ status: 403 }], [m2]: [{ throws: true }] }))), /AI_BUSY/);
+        await assert.rejects(callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: "nope" } }], [m2]: [{ status: 500 }] }))), /AI_INVALID/);
+
+        // overall deadline: a hung model is cut off, the fallback gets what is left
+        {
+            const t0 = Date.now();
+            await assert.rejects(callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ delayMs: 5000 }], [m2]: [{ delayMs: 5000 }] }), { deadlineMs: 150 })), /AI_BUSY/);
+            assert.ok(Date.now() - t0 < 1000, "deadline");
+        }
+
+        // hint headers: the model is told the columns; the result has exactly those columns, headers first
+        seen.length = 0;
+        const headers = ["Farm Name", "Birds", "Generator"];
+        const filled = await callVisionTable(JPEG, { headers }, o(cf({ [m1]: [{ result: { response: { rows: [["farm name", "birds", "generator"], ["Jelly", "6,000", "yes", "stray"], ["Akin", "1,400"]] } } }] })));
+        assert.deepEqual(filled, { rows: [headers, ["Jelly", "6,000", "yes"], ["Akin", "1,400", ""]] });
+        assert.match(seen[0].body.messages.at(-1).content.find((c: any) => c.type === "text").text, /"Farm Name","Birds","Generator"/);
+        // model left the header row out: headers are put in front, no data row lost
+        assert.deepEqual(await callVisionTable(JPEG, { headers: ["A", "B"] }, o(cf({ [m1]: [{ result: { response: { rows: [["1", "2"]] } } }] }))), { rows: [["A", "B"], ["1", "2"]] });
+
+        // nothing from the photo or the reply is logged (register photos carry farmers' phone numbers)
+        {
+            const logged: string[] = [];
+            const orig = { warn: console.warn, log: console.log, error: console.error };
+            console.warn = console.log = console.error = (...a: any[]) => { logged.push(a.map(String).join(" ")); };
+            try {
+                await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: "Karim 01712345678 not json" } }], [m2]: [{ result: { response: { rows: "01812345678" } } }] }))).catch(() => {});
+            } finally { Object.assign(console, orig); }
+            assert.ok(logged.length > 0);
+            assert.ok(logged.every((l) => !/0171|0181|Karim|\/9j\//.test(l)), logged.join("\n"));
+        }
+
+        // image checks before any quota: size cap, data URI prefix, image type
+        assert.deepEqual(checkVisionImage("data:image/png;base64,iVBORw0KGgo" + "A".repeat(50)), { base64: "iVBORw0KGgo" + "A".repeat(50), mime: "image/png" });
+        assert.equal(checkVisionImage(JPEG).mime, "image/jpeg");
+        assert.equal(checkVisionImage("UklGR" + "A".repeat(50)).mime, "image/webp");
+        assert.throws(() => checkVisionImage("/9j/" + "A".repeat(1_500_001)), (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_TOO_LARGE");
+        assert.throws(() => checkVisionImage("JVBERi0xLjQK" + "A".repeat(50)), (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_BAD_IMAGE"); // a PDF
+        assert.throws(() => checkVisionImage("/9j/ not base64 !!"), (e: any) => e?.message === "AI_BAD_IMAGE");
+
+        // quota kind "vision": attempts capped at 3x the daily limit
+        const log: string[] = [];
+        const dump = (q: any) => q.queryChunks.map((c: any) => (c && typeof c === "object" && Array.isArray(c.value) ? c.value.join("") : JSON.stringify(c))).join("");
+        assert.equal(await withUse({ execute: async (q: any) => { log.push(dump(q)); return { rows: [{ count: 1 }] }; } }, "u", "vision", 10, async () => 1), 1);
+        assert.match(log[0], /"vision_try"/); assert.match(log[0], /30/);
+        assert.match(log[1], /"vision"/);
     }
     console.log("ai presentation helpers: all assertions passed");
 })().catch((e) => { console.error(e); process.exit(1); });
