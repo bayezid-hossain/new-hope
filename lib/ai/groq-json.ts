@@ -18,17 +18,24 @@ const cleanJsonText = (s: string) =>
 /**
  * Calls Groq in JSON mode and validates the reply with `schema`.
  * API error or timeout: next model. Invalid JSON or schema mismatch: one retry on the same model, then next model.
- * All models failing throws Error("AI_BUSY").
+ * Everything (all models and retries) must finish within `deadlineMs` (default 45 s, under the route's 60 s maxDuration);
+ * each request's timeout is cut to what is left.
+ * All models failing throws Error("AI_INVALID") when any model answered with unusable output (tokens were spent),
+ * else Error("AI_BUSY") (provider errors, network, timeouts, deadline).
  */
 export async function callGroqJSON<S extends z.ZodTypeAny>(
     groq: Pick<Groq, "chat">,
     messages: Msg[],
     schema: S,
-    opts: { maxTokens?: number; timeoutMs?: number; onUsage?: (u: GroqUsage) => void } = {},
+    opts: { maxTokens?: number; timeoutMs?: number; deadlineMs?: number; onUsage?: (u: GroqUsage) => void } = {},
 ): Promise<z.output<S>> {
+    const deadline = Date.now() + (opts.deadlineMs ?? 45000);
     let last: unknown = null;
-    for (const model of TEXT_MODELS) {
+    let invalid = false;
+    models: for (const model of TEXT_MODELS) {
         for (let attempt = 0; attempt < 2; attempt++) {
+            const left = deadline - Date.now();
+            if (left <= 0) { last = new Error("deadline reached"); break models; }
             try {
                 const completion = await groq.chat.completions.create(
                     {
@@ -40,11 +47,12 @@ export async function callGroqJSON<S extends z.ZodTypeAny>(
                         reasoning_effort: reasoningFor(model),
                         stream: false,
                     },
-                    { timeout: opts.timeoutMs ?? 30000, maxRetries: 0 },
+                    { timeout: Math.min(opts.timeoutMs ?? 30000, left), maxRetries: 0 },
                 );
                 const u = completion.usage;
                 if (u) opts.onUsage?.({ model, promptTokens: u.prompt_tokens, completionTokens: u.completion_tokens, totalTokens: u.total_tokens });
                 const text = cleanJsonText(completion.choices?.[0]?.message?.content ?? "");
+                invalid = true; // a reply came back: if it does not validate, its tokens were still spent
                 let parsed: unknown;
                 try { parsed = JSON.parse(text); } catch { last = new Error(`invalid JSON from ${model}`); continue; } // retry same model once
                 const r = schema.safeParse(parsed);
@@ -57,5 +65,5 @@ export async function callGroqJSON<S extends z.ZodTypeAny>(
         }
     }
     console.warn("[ai] all models failed:", (last as any)?.message ?? last);
-    throw new Error("AI_BUSY");
+    throw new Error(invalid ? "AI_INVALID" : "AI_BUSY");
 }

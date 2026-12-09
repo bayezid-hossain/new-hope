@@ -21,8 +21,11 @@ export function imagePrompt(desc: string, style: ImageStyle, shape: "slide" | "c
 export const insightsUser = (slides: unknown) =>
     `For each slide write 2-3 insight bullets. In "numbers" list every number the bullet uses, exactly as written in the bullet. Shape: {"slides":[{"slideId":string,"bullets":[{"text":string,"numbers":string[]}]}]}. Slides: ${JSON.stringify(slides)}`;
 
+// Phone numbers are sent as [P1], [P2]... and put back by the server.
+const KEEP_TOKENS = "Copy tokens like [P1] or [P2] exactly as written (they stand for phone numbers).";
+
 export const draftUser = (facts: unknown, slides: unknown) =>
-    `Draft these slides from the facts. Keep the officer's existing lines and rows, improve them, add what is missing. Shape: {"slides":[{"slideId":string,"text"?:string,"rows"?:string[][]}]}. Facts: ${JSON.stringify(facts)}. Slides: ${JSON.stringify(slides)}`;
+    `Draft these slides from the facts. Keep the officer's existing lines and rows, improve them, add what is missing. ${KEEP_TOKENS} Shape: {"slides":[{"slideId":string,"text"?:string,"rows"?:string[][]}]}. Facts: ${JSON.stringify(facts)}. Slides: ${JSON.stringify(slides)}`;
 
 export const rewriteUser = (mode: string, instruction: string | undefined, payload: unknown) =>
-    `Rewrite (${mode}${instruction ? `: ${instruction}` : ""}). Keep every number and name unchanged. Shape: {"text"?:string,"rows"?:string[][]}. Input: ${JSON.stringify(payload)}`;
+    `Rewrite (${mode}${instruction ? `: ${instruction}` : ""}). Keep every number and name unchanged. ${KEEP_TOKENS} Shape: {"text"?:string,"rows"?:string[][]}. Input: ${JSON.stringify(payload)}`;

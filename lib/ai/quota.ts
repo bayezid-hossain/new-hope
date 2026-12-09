@@ -1,6 +1,9 @@
+import { TRPCError } from "@trpc/server";
 import { sql } from "drizzle-orm";
 
-export type AiKind = "text" | "image";
+/** "text" / "image" are the daily uses; "*_try" count every attempt (kind is free text in ai_usage). */
+export type AiKind = "text" | "image" | "text_try" | "image_try";
+type Db = { execute: (q: any) => Promise<any> };
 
 /** Asia/Dhaka (UTC+6, no DST) calendar day as YYYY-MM-DD. */
 export const dhakaDay = (d = new Date()) => new Date(d.getTime() + 6 * 3600e3).toISOString().slice(0, 10);
@@ -8,26 +11,52 @@ export const dhakaDay = (d = new Date()) => new Date(d.getTime() + 6 * 3600e3).t
 // drizzle's neon-serverless driver returns a pg QueryResult ({ rows }); other drivers return the rows array.
 const rowsOf = <R>(r: any): R[] => (Array.isArray(r) ? r : r?.rows ?? []);
 
-/** Takes one use atomically. Returns false when the daily limit is already reached. */
-export async function takeUse(db: { execute: (q: any) => Promise<any> }, userId: string, kind: AiKind, limit: number): Promise<boolean> {
-    if (!(limit > 0)) return false;
+/** Takes one use atomically. Returns the day it was counted on, or null when the daily limit is already reached. */
+export async function takeUse(db: Db, userId: string, kind: AiKind, limit: number): Promise<string | null> {
+    if (!(limit > 0)) return null;
     const day = dhakaDay();
     const r = await db.execute(sql`
         INSERT INTO ai_usage (user_id, day, kind, count) VALUES (${userId}, ${day}, ${kind}, 1)
         ON CONFLICT (user_id, day, kind) DO UPDATE SET count = ai_usage.count + 1 WHERE ai_usage.count < ${limit}
         RETURNING count`);
-    return rowsOf(r).length > 0;
+    return rowsOf(r).length > 0 ? day : null;
 }
 
-/** Gives back a use after a failed AI call. */
-export async function refundUse(db: { execute: (q: any) => Promise<any> }, userId: string, kind: AiKind): Promise<void> {
-    await db.execute(sql`UPDATE ai_usage SET count = GREATEST(count - 1, 0) WHERE user_id = ${userId} AND day = ${dhakaDay()} AND kind = ${kind}`);
+/** Gives back a use after a failed AI call, on the day it was taken (a call can cross Dhaka midnight). */
+export async function refundUse(db: Db, userId: string, kind: AiKind, day: string): Promise<void> {
+    await db.execute(sql`UPDATE ai_usage SET count = GREATEST(count - 1, 0) WHERE user_id = ${userId} AND day = ${day} AND kind = ${kind}`);
 }
 
 /** Today's used counts. */
-export async function usage(db: { execute: (q: any) => Promise<any> }, userId: string): Promise<{ text: number; image: number }> {
+export async function usage(db: Db, userId: string): Promise<{ text: number; image: number }> {
     const r = await db.execute(sql`SELECT kind, count FROM ai_usage WHERE user_id = ${userId} AND day = ${dhakaDay()}`);
     const rows = rowsOf<{ kind: string; count: number }>(r);
     const of = (k: string) => Number(rows.find((x) => x.kind === k)?.count ?? 0);
     return { text: of("text"), image: of("image") };
+}
+
+// Attempts per day, refunded or not: 3x the daily limit. Stops a client from looping on provider failures
+// (each refunded failure still costs provider quota).
+const TRY_FACTOR = 3;
+
+/**
+ * Takes an attempt (never refunded) and a daily use, runs `fn`. Errors: AI_LIMIT (429) or AI_BUSY (503).
+ * The use is refunded when the provider failed (API error, network, timeout: Error("AI_BUSY") or anything unexpected),
+ * not when the model answered with invalid output (Error("AI_INVALID")): those tokens were spent.
+ */
+export async function withUse<T>(db: Db, userId: string, kind: "text" | "image", limit: number, fn: () => Promise<T>): Promise<T> {
+    const limitHit = () => new TRPCError({ code: "TOO_MANY_REQUESTS", message: "AI_LIMIT" });
+    if (!(await takeUse(db, userId, `${kind}_try`, limit * TRY_FACTOR))) throw limitHit();
+    const day = await takeUse(db, userId, kind, limit);
+    if (!day) throw limitHit();
+    try {
+        return await fn();
+    } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg !== "AI_INVALID") {
+            await refundUse(db, userId, kind, day).catch((err) => console.warn("[ai] refund failed:", err?.message ?? err));
+        }
+        if (msg !== "AI_BUSY" && msg !== "AI_INVALID") console.warn("[ai] presentation call failed:", msg);
+        throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "AI_BUSY" });
+    }
 }
