@@ -13,21 +13,32 @@ import { normalizeRows } from "./vision-table";
  * - insights / draft: up to 12,000 chars of data (~5,000 tokens with the instructions) + 2,500 completion tokens:
  *   at most ~7,500, so one full request fits in a minute. A full 11-slide deck is ~5,000 chars (2,200 prompt tokens).
  * - rewrite: 6,000 chars (~2,500 tokens) + 1,500 completion tokens.
- * - infographic: topic + context (zod caps them at 200 + 1,500 chars; ~1,500 prompt tokens with the instructions) + 2,000 completion tokens.
+ * - infographic: topic + context, raw length (zod caps them at 200 + 1,500 chars; ~1,500 prompt tokens with the
+ *   instructions, more in Bangla) + 3,000 completion tokens (a Bangla tableCards reply needs ~2,000).
  * Larger requests are refused with BAD_REQUEST "AI_TOO_LARGE" before any quota is taken.
  */
 export const AI_BUDGET = {
     insights: { maxTokens: 2500, promptChars: 12000 },
     draft: { maxTokens: 2500, promptChars: 12000 },
     rewrite: { maxTokens: 1500, promptChars: 6000 },
-    infographic: { maxTokens: 2000, promptChars: 2000 },
+    infographic: { maxTokens: 3000, promptChars: 3500 },
 };
 
 const MAX_BULLET_CHARS = 160;
 
+const tooLarge = () => new TRPCError({ code: "BAD_REQUEST", message: "AI_TOO_LARGE" });
+
 function checkBudget(data: unknown, maxChars: number): void {
-    if (JSON.stringify(data).length > maxChars) throw new TRPCError({ code: "BAD_REQUEST", message: "AI_TOO_LARGE" });
+    if (JSON.stringify(data).length > maxChars) throw tooLarge();
 }
+
+/**
+ * A base64 media input (audio or image). Over 4,000,000 chars is refused by zod with the message AI_TOO_LARGE (the
+ * error formatter in trpc/init sends a zod error's field messages as the error message); under 16 chars with `badMessage`.
+ * The per-format caps (smaller) are checked by checkAudio / checkVisionImage, also as AI_TOO_LARGE.
+ */
+export const mediaBase64 = (badMessage: "AI_BAD_AUDIO" | "AI_BAD_IMAGE") =>
+    z.string().min(16, badMessage).max(4_000_000, "AI_TOO_LARGE");
 
 // ---------- insights ----------
 
@@ -126,8 +137,11 @@ export function finishRewrite(out: { text?: string; rows?: string[][] }, p: Rewr
 
 // ---------- voice to slide ----------
 
-/** voice: the transcript is capped at 4,000 chars by the input (~2,000 tokens with the instructions; Bangla tokenizes denser). */
-export const VOICE_BUDGET = { maxTokens: 1500, promptChars: 6000, bullets: 6, rows: 30, cols: 12, cellChars: 200, pairs: 10, pairChars: 300 };
+/**
+ * voice: the transcript is capped at 4,000 chars by the input (~2,000 tokens with the instructions; Bangla tokenizes denser).
+ * Completion tokens per target: a 30-row table needs more than 6 bullets or 10 pairs.
+ */
+export const VOICE_BUDGET = { maxTokens: { bullets: 1500, rows: 2500, pairs: 1500 } satisfies Record<VoiceTarget, number>, promptChars: 6000, bullets: 6, rows: 30, cols: 12, cellChars: 200, pairs: 10, pairChars: 300 };
 
 export type VoicePrepared = { target: VoiceTarget; headers?: string[]; user: string; redactor: Redactor };
 
@@ -149,7 +163,8 @@ const cut = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n).
  * rows is just the header row. Throws Error("AI_INVALID") when the reply has nothing for the target (tokens spent, not refunded).
  */
 export function finishVoice(out: VoiceOut, p: VoicePrepared): { text: string } | { rows: string[][] } {
-    const r = (s: string, n: number) => p.redactor.restore(cut(s, n));
+    // Placeholders go back before cutting, so a [P#] at the edge is never cut in half.
+    const r = (s: string, n: number) => cut(p.redactor.restore(s), n);
     if (p.target === "bullets") {
         const lines = (out.bullets ?? []).map((b) => r(b.replace(/^\s*(?:[•\-*–]|\d+[.)])\s*/, ""), MAX_BULLET_CHARS)).filter(Boolean).slice(0, VOICE_BUDGET.bullets);
         if (!lines.length) throw new Error("AI_INVALID");
@@ -160,8 +175,8 @@ export function finishVoice(out: VoiceOut, p: VoicePrepared): { text: string } |
         if (!rows.length) throw new Error("AI_INVALID");
         return { rows };
     }
-    const norm = normalizeRows((out.rows ?? []).map((row) => row.map((c) => cut(c, VOICE_BUDGET.cellChars))), p.headers);
-    const rows = norm.slice(0, VOICE_BUDGET.rows + 1).map((row) => row.map((c) => p.redactor.restore(c).slice(0, VOICE_BUDGET.cellChars)));
+    const norm = normalizeRows((out.rows ?? []).map((row) => row.map((c) => r(c, VOICE_BUDGET.cellChars))), p.headers);
+    const rows = norm.slice(0, VOICE_BUDGET.rows + 1);
     if (!rows.length) throw new Error("AI_INVALID");
     return { rows };
 }
@@ -178,12 +193,12 @@ export const voiceOutSchema = {
 
 export type InfographicPrepared = { user: string; redactor: Redactor };
 
-/** Masks phone numbers in the topic and context, checks the budget, builds the prompt. */
+/** Checks the budget on the raw topic + context length, masks phone numbers in them, builds the prompt. */
 export function prepareInfographic(topic: string, context: string | undefined, layout?: InfographicLayout): InfographicPrepared {
+    if (topic.length + (context?.length ?? 0) > AI_BUDGET.infographic.promptChars) throw tooLarge();
     const redactor = createRedactor();
     const t = redactor.text(topic);
     const c = context === undefined ? undefined : redactor.text(context);
-    checkBudget({ t, c }, AI_BUDGET.infographic.promptChars);
     return { user: infographicUser(t, c, layout), redactor };
 }
 

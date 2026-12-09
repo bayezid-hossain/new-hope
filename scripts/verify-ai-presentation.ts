@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { callGroqJSON } from "../lib/ai/groq-json";
 import { generateFluxImage } from "../lib/ai/flux";
-import { VISION_CAPS, VISION_MODELS, callVisionTable, checkVisionImage } from "../lib/ai/vision-table";
-import { dhakaDay, refundUse, takeUse, withUse } from "../lib/ai/quota";
+import { VISION_CAPS, VISION_MODELS, callVisionTable, checkVisionImage, visionHintSchema } from "../lib/ai/vision-table";
+import { dhakaDay, refundUse, takeGlobalUse, takeUse, utcDay, withUse } from "../lib/ai/quota";
 import { PHONE_HEAD, createRedactor, dropPhoneColumns } from "../lib/ai/redact";
 import { keepGroundedBullets, slideNumbers } from "../lib/ai/number-check";
 import { systemPrompt, imagePrompt } from "../lib/ai/presentation-prompts";
 import {
     AI_BUDGET, VOICE_BUDGET, finishDraft, finishInfographic, finishInsights, finishRewrite, finishVoice,
-    prepareDraft, prepareInfographic, prepareInsights, prepareRewrite, prepareVoice, voiceOutSchema,
+    mediaBase64, prepareDraft, prepareInfographic, prepareInsights, prepareRewrite, prepareVoice, voiceOutSchema,
 } from "../lib/ai/presentation-requests";
 import { VOICE_CAPS, WHISPER_MODELS, checkAudio, resolveLang, sniffAudio, transcribeAudio } from "../lib/ai/voice";
 import { INFOGRAPHIC_ICONS, LAYOUT_SCHEMAS, clipText, infographicSchema, infographicSchemaFor, infographicUser, normalizeIcon } from "../lib/ai/infographic";
@@ -128,7 +128,7 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
 
     // 3. token budget: completion caps and a prompt-size cap that rejects before any quota is taken
     {
-        assert.deepEqual(AI_BUDGET, { insights: { maxTokens: 2500, promptChars: 12000 }, draft: { maxTokens: 2500, promptChars: 12000 }, rewrite: { maxTokens: 1500, promptChars: 6000 }, infographic: { maxTokens: 2000, promptChars: 2000 } });
+        assert.deepEqual(AI_BUDGET, { insights: { maxTokens: 2500, promptChars: 12000 }, draft: { maxTokens: 2500, promptChars: 12000 }, rewrite: { maxTokens: 1500, promptChars: 6000 }, infographic: { maxTokens: 3000, promptChars: 3500 } });
         const big = Array.from({ length: 20 }, (_, i) => ({ slideId: "s" + i, title: "Production", kind: "table" as const, rows: Array.from({ length: 31 }, () => Array.from({ length: 12 }, () => "1234.5678")) }));
         assert.throws(() => prepareInsights(big), (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_TOO_LARGE");
         assert.throws(() => prepareDraft({ notes: "x".repeat(12500) }, [{ slideId: "s", kind: "targets" }]), (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_TOO_LARGE");
@@ -366,21 +366,21 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
         assert.throws(() => checkAudio(b64([0xff, 0xf1, 0x50, 0x80, ...new Array(100).fill(0)])), badAudio);
 
         // Whisper request shape: turbo first, a named file of the right type, json, temperature 0, language + prompt when given
-        type W = { status?: number; text?: string; delayMs?: number };
+        type W = { status?: number; text?: string; delayMs?: number; duration?: number };
         const wseen: { body: any; opts: any }[] = [];
         const whisper = (replies: Record<string, W[]>) => ({ audio: { transcriptions: { create: async (body: any, opts: any) => {
             wseen.push({ body, opts });
             const r = replies[body.model]?.shift() ?? { status: 500 };
             if (r.delayMs) await new Promise((res) => setTimeout(res, r.delayMs));
             if (r.status) throw Object.assign(new Error(`${r.status} provider says: Karim 01712345678`), { status: r.status });
-            return { text: r.text };
+            return { text: r.text, ...(r.duration !== undefined && { duration: r.duration }) };
         } } } }) as any;
         const audio = checkAudio(b64(m4a(3000)));
         assert.deepEqual(WHISPER_MODELS, ["whisper-large-v3-turbo", "whisper-large-v3"]);
         assert.deepEqual(await transcribeAudio(whisper({ "whisper-large-v3-turbo": [{ text: "  Karim   has 4,000 birds " }] }), audio, "en"), { text: "Karim has 4,000 birds" });
         const req = wseen[0];
         assert.equal(req.body.model, "whisper-large-v3-turbo");
-        assert.equal(req.body.response_format, "json");
+        assert.equal(req.body.response_format, "verbose_json");
         assert.equal(req.body.temperature, 0);
         assert.equal(req.body.language, "en");
         assert.match(req.body.prompt, /DOC/);
@@ -404,7 +404,7 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
             assert.deepEqual(wseen.map((w) => w.body.model), WHISPER_MODELS);
         }
         wseen.length = 0;
-        await assert.rejects(transcribeAudio(whisper({ "whisper-large-v3-turbo": [{ status: 400 }], "whisper-large-v3": [{ text: "ok" }] }), audio, "en"), /AI_BUSY/);
+        await assert.rejects(transcribeAudio(whisper({ "whisper-large-v3-turbo": [{ status: 400 }], "whisper-large-v3": [{ text: "ok" }] }), audio, "en"), (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_BAD_AUDIO");
         assert.equal(wseen.length, 1);
         await assert.rejects(transcribeAudio(whisper({ "whisper-large-v3-turbo": [{ status: 500 }], "whisper-large-v3": [{ status: 502 }] }), audio, "en"), /AI_BUSY/);
         // transcript capped at 4,000 chars
@@ -478,7 +478,7 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
         const rowsOut = await callGroqJSON(fake({ "openai/gpt-oss-120b": ['{"rows":[["Farm Name","Quantity","Location"],["Karim Poultry","4000","[P1]"]]}'] }) as any, [], voiceOutSchema.rows);
         assert.deepEqual(finishVoice(rowsOut, pv), { rows: [["Farm Name", "Quantity", "Location"], ["Karim Poultry", "4000", "01712345678"]] });
         // budget: AI_TOO_LARGE before quota
-        assert.deepEqual(VOICE_BUDGET, { maxTokens: 1500, promptChars: 6000, bullets: 6, rows: 30, cols: 12, cellChars: 200, pairs: 10, pairChars: 300 });
+        assert.deepEqual(VOICE_BUDGET, { maxTokens: { bullets: 1500, rows: 2500, pairs: 1500 }, promptChars: 6000, bullets: 6, rows: 30, cols: 12, cellChars: 200, pairs: 10, pairChars: 300 });
         assert.throws(() => prepareVoice("bullets", "x".repeat(6500), undefined), tooLarge);
     }
 
@@ -555,7 +555,120 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
         assert.equal(calls.length, 2);
         assert.deepEqual(done.items.map((x: any) => x.icon), ["lightbulb", "spray-can", "wheat"]);
         assert.ok(all(done, (s) => !/\[P\d+\]/.test(s)));
-        assert.equal(AI_BUDGET.infographic.maxTokens, 2000);
+        assert.equal(AI_BUDGET.infographic.maxTokens, 3000);
+    }
+    // 11. review fixes: voice duration, shared Cloudflare caps, safer limits
+    {
+        const b64 = (b: Uint8Array | number[]) => Buffer.from(Uint8Array.from(b as any)).toString("base64");
+        const be32 = (n: number) => [(n >>> 24) & 255, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+        const str = (t: string) => [...t].map((c) => c.charCodeAt(0));
+        const m4a = (ms: number, pad = 80) => [...be32(16), ...str("ftypM4A "), 0, 0, 0, 0, ...be32(8 + 108), ...str("moov"), ...be32(108), ...str("mvhd"), 0, 0, 0, 0, ...be32(0), ...be32(0), ...be32(1000), ...be32(ms), ...new Array(pad).fill(0)];
+        const tooLarge = (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_TOO_LARGE";
+        const dump = (q: any) => q.queryChunks.map((c: any) => (c && typeof c === "object" && Array.isArray(c.value) ? c.value.join("") : JSON.stringify(c))).join("");
+
+        // 1. Whisper's reported duration is checked: over 61 s is AI_TOO_LARGE, not refunded (the seconds were billed)
+        const whisper = (reply: { text?: string; duration?: number; status?: number }) => ({ audio: { transcriptions: { create: async () => {
+            if (reply.status) throw Object.assign(new Error("refused"), { status: reply.status });
+            return { text: reply.text, duration: reply.duration };
+        } } } }) as any;
+        const audio = checkAudio(b64(m4a(3000)));
+        assert.deepEqual(await transcribeAudio(whisper({ text: "ok", duration: 60.9 }), audio, "en"), { text: "ok" });
+        await assert.rejects(transcribeAudio(whisper({ text: "long", duration: 75.2 }), audio, "en"), tooLarge);
+        {
+            const log: string[] = [];
+            const db = { execute: async (q: any) => { log.push(dump(q)); return { rows: [{ count: 1 }] }; } };
+            await assert.rejects(withUse(db, "u", "voice", 8, () => transcribeAudio(whisper({ text: "long", duration: 75 }), audio, "en")), tooLarge);
+            assert.ok(log.every((l) => !/UPDATE ai_usage/.test(l)), "AI_TOO_LARGE from the provider is not refunded");
+            // 4. a refused file (provider 4xx) is a refunded BAD_REQUEST AI_BAD_AUDIO
+            log.length = 0;
+            await assert.rejects(withUse(db, "u", "voice", 8, () => transcribeAudio(whisper({ status: 400 }), audio, "en")), (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_BAD_AUDIO");
+            assert.ok(log.some((l) => /UPDATE ai_usage/.test(l) && /"voice"/.test(l)), "AI_BAD_AUDIO is refunded");
+        }
+        // byte caps: compressed formats <= 1,200,000 base64 chars, WAV <= 3,000,000
+        assert.equal(VOICE_CAPS.compressedChars, 1_200_000);
+        assert.throws(() => checkAudio(b64(m4a(30000, 950_000))), tooLarge); // ~1.27 M chars of m4a with a 30 s header
+        checkAudio(b64(m4a(30000, 850_000)));
+        // 3. a truncated version-1 mvhd reads as no length (null), not NaN
+        {
+            const v1 = [...be32(16), ...str("ftypM4A "), 0, 0, 0, 0, ...be32(8), ...str("mvhd"), 1, 0, 0, 0, ...new Array(16).fill(0), ...be32(1000), ...be32(0)];
+            assert.equal(checkAudio(b64(v1)).durationMs, null);
+        }
+
+        // 2. shared (account-wide) daily caps on the UTC day; per-user use refunded when the shared cap is reached
+        assert.equal(utcDay(new Date("2026-12-08T23:30:00Z")), "2026-12-08");
+        assert.equal(utcDay(new Date("2026-12-09T00:00:00Z")), "2026-12-09");
+        {
+            const log: string[] = [];
+            const db = (globalFull: boolean) => ({ execute: async (q: any) => { const t = dump(q); log.push(t); return { rows: globalFull && /ai_global_usage/.test(t) ? [] : [{ count: 1 }] }; } });
+            assert.equal(await takeGlobalUse(db(false), "vision", 40), utcDay());
+            assert.match(log[0], /INSERT INTO ai_global_usage/); assert.match(log[0], /"vision"/); assert.match(log[0], /40/);
+            assert.equal(await takeGlobalUse(db(true), "vision", 40), null);
+            assert.equal(await takeGlobalUse(db(false), "vision", 0), null);
+            log.length = 0;
+            assert.equal(await withUse(db(false), "u", "vision", 10, async () => 1, { globalLimit: 40 }), 1);
+            assert.deepEqual(log.map((l) => (/ai_global_usage/.test(l) ? "global" : /"vision_try"/.test(l) ? "try" : "use")), ["try", "use", "global"]);
+            log.length = 0;
+            let ran = false;
+            await assert.rejects(withUse(db(true), "u", "image", 5, async () => { ran = true; return 1; }, { globalLimit: 60 }), (e: any) => e?.code === "TOO_MANY_REQUESTS" && e.message === "AI_SHARED_LIMIT");
+            assert.equal(ran, false);
+            assert.match(log.at(-1)!, /UPDATE ai_usage/); assert.match(log.at(-1)!, /"image"/);
+            // Cloudflare's daily allocation (HTTP 429 or code 4006): AI_SHARED_LIMIT, per-user use refunded, shared count kept
+            const [m1, m2] = VISION_MODELS;
+            const cfFail = (status: number, code: number) => (async () => ({ ok: false, status, json: async () => ({ success: false, errors: [{ code, message: "daily" }] }) })) as any;
+            for (const [status, code] of [[429, 4006], [400, 4006], [429, 3036]]) {
+                log.length = 0;
+                await assert.rejects(withUse(db(false), "u", "vision", 10, () => callVisionTable("/9j/AAAA", undefined, { accountId: "a", token: "t", fetch: cfFail(status, code) }), { globalLimit: 40 }),
+                    (e: any) => e?.code === "TOO_MANY_REQUESTS" && e.message === "AI_SHARED_LIMIT");
+                assert.ok(log.some((l) => /UPDATE ai_usage/.test(l)));
+                assert.ok(!log.some((l) => /UPDATE ai_global_usage/.test(l)));
+            }
+            log.length = 0;
+            await assert.rejects(withUse(db(false), "u", "image", 5, () => generateFluxImage("farm", { accountId: "a", token: "t", fetch: cfFail(429, 4006) }), { globalLimit: 60 }),
+                (e: any) => e?.message === "AI_SHARED_LIMIT");
+            assert.ok(log.some((l) => /UPDATE ai_usage/.test(l)));
+            // 4. a refused image (4xx on every model) is a refunded AI_BAD_IMAGE; capacity (429 code 3040) still falls back
+            const per = (replies: Record<string, { status: number; code?: number; rows?: string[][] }>) => (async (url: string) => {
+                const r = replies[url.split("/ai/run/")[1]];
+                return { ok: r.status < 300, status: r.status, json: async () => (r.status < 300 ? { success: true, result: { response: { rows: r.rows } } } : { success: false, errors: [{ code: r.code ?? 5006 }] }) };
+            }) as any;
+            log.length = 0;
+            await assert.rejects(withUse(db(false), "u", "vision", 10, () => callVisionTable("/9j/AAAA", undefined, { accountId: "a", token: "t", fetch: per({ [m1]: { status: 400 }, [m2]: { status: 400 } }) })),
+                (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_BAD_IMAGE");
+            assert.ok(log.some((l) => /UPDATE ai_usage/.test(l)));
+            assert.deepEqual(await callVisionTable("/9j/AAAA", undefined, { accountId: "a", token: "t", fetch: per({ [m1]: { status: 429, code: 3040 }, [m2]: { status: 200, rows: [["A"]] } }) }), { rows: [["A"]] });
+        }
+
+        // 5. zod size errors read AI_TOO_LARGE (the error formatter joins field messages)
+        {
+            const inp = z.object({ audioBase64: mediaBase64("AI_BAD_AUDIO") });
+            const r = inp.safeParse({ audioBase64: "A".repeat(4_000_001) });
+            assert.ok(!r.success);
+            assert.deepEqual(Object.values(r.error.flatten().fieldErrors).flat(), ["AI_TOO_LARGE"]);
+            const s = inp.safeParse({ audioBase64: "AAAA" });
+            assert.deepEqual(Object.values(s.error!.flatten().fieldErrors).flat(), ["AI_BAD_AUDIO"]);
+        }
+        // 9. hint headers must not be empty
+        assert.ok(!visionHintSchema.safeParse({ headers: ["Farm", "  "] }).success);
+        assert.ok(visionHintSchema.safeParse({ headers: ["Farm", "Qty"] }).success);
+
+        // 7. infographic budget: raw topic + context length (3,500), not JSON-escaped length
+        prepareInfographic("Biosecurity", '"'.repeat(1500) + "\n".repeat(1500));
+        assert.throws(() => prepareInfographic("t".repeat(200), "c".repeat(3400)), tooLarge);
+        // 10. the model is told to keep [P#] tokens exactly (finishInfographic puts them back)
+        assert.match(infographicUser("Vet visits", "Dr. Rahman [P1]"), /\[P1\].*exactly/);
+        assert.doesNotMatch(infographicUser("Vet visits", "x"), /leave them out/);
+
+        // 8. finishVoice restores [P#] before cutting cells (a token at the edge is not cut in half)
+        {
+            const p = prepareVoice("rows", "x 01712345678", undefined);
+            const cell = "y".repeat(190) + " [P1]";
+            const out = finishVoice({ rows: [["Note"], [cell]] }, p) as { rows: string[][] };
+            assert.equal(out.rows[1][0].length, 200);
+            assert.ok(out.rows[1][0].startsWith("y".repeat(190) + " 01712"));
+            assert.doesNotMatch(out.rows[1][0], /\[P/);
+            const pb = prepareVoice("bullets", "x 01712345678", undefined);
+            assert.doesNotMatch((finishVoice({ bullets: ["z".repeat(157) + " [P1]"] }, pb) as { text: string }).text, /\[P/);
+        }
     }
     console.log("ai presentation helpers: all assertions passed");
 })().catch((e) => { console.error(e); process.exit(1); });

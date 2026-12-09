@@ -1,11 +1,11 @@
 import { member } from "@/db/schema";
 import { callGroqJSON, type Msg } from "@/lib/ai/groq-json";
 import { generateFluxImage } from "@/lib/ai/flux";
-import { callVisionTable, checkVisionImage } from "@/lib/ai/vision-table";
+import { callVisionTable, checkVisionImage, visionHintSchema } from "@/lib/ai/vision-table";
 import { INFOGRAPHIC_LAYOUTS, infographicSchemaFor } from "@/lib/ai/infographic";
 import { imagePrompt, infographicSystem, systemPrompt, type Lang } from "@/lib/ai/presentation-prompts";
 import {
-    AI_BUDGET, VOICE_BUDGET, finishDraft, finishInfographic, finishInsights, finishRewrite, finishVoice,
+    AI_BUDGET, VOICE_BUDGET, finishDraft, finishInfographic, finishInsights, finishRewrite, finishVoice, mediaBase64,
     prepareDraft, prepareInfographic, prepareInsights, prepareRewrite, prepareVoice, voiceOutSchema,
 } from "@/lib/ai/presentation-requests";
 import { dhakaDay, usage, withUse as withQuota, type UseKind } from "@/lib/ai/quota";
@@ -19,13 +19,26 @@ import { createTRPCRouter, proProcedure } from "../init";
 const TEXT_LIMIT = Number(process.env.AI_TEXT_DAILY ?? 20);
 const IMAGE_LIMIT = Number(process.env.AI_IMAGE_DAILY ?? 5);
 const VISION_LIMIT = Number(process.env.AI_VISION_DAILY ?? 10);
-const VOICE_LIMIT = Number(process.env.AI_VOICE_DAILY ?? 10);
+const VOICE_LIMIT = Number(process.env.AI_VOICE_DAILY ?? 8);
 const LIMITS: Record<UseKind, number> = { text: TEXT_LIMIT, image: IMAGE_LIMIT, vision: VISION_LIMIT, voice: VOICE_LIMIT };
+
+/**
+ * Account-wide daily caps (all users together) for the kinds that run on the one shared Cloudflare account, whose free
+ * allocation (10,000 neurons a day) resets at 00:00 UTC: counted per UTC day in ai_global_usage. Reached: AI_SHARED_LIMIT.
+ */
+const GLOBAL_LIMITS: Partial<Record<UseKind, number>> = {
+    vision: Number(process.env.AI_GLOBAL_VISION_DAILY ?? 40),
+    image: Number(process.env.AI_GLOBAL_IMAGE_DAILY ?? 60),
+};
 
 type Ctx = { db: any; user: { id: string } };
 
-/** Takes an attempt and a daily use, runs `fn`; see withUse in lib/ai/quota. Errors: AI_LIMIT (429) or AI_BUSY (503). */
-const withUse = <T>(ctx: Ctx, kind: UseKind, fn: () => Promise<T>) => withQuota(ctx.db, ctx.user.id, kind, LIMITS[kind], fn);
+/**
+ * Takes an attempt, a daily use and (vision, image) a shared use, runs `fn`; see withUse in lib/ai/quota.
+ * Errors: AI_LIMIT / AI_SHARED_LIMIT (429), BAD_REQUEST from the provider, or AI_BUSY (503).
+ */
+const withUse = <T>(ctx: Ctx, kind: UseKind, fn: () => Promise<T>) =>
+    withQuota(ctx.db, ctx.user.id, kind, LIMITS[kind], fn, { globalLimit: GLOBAL_LIMITS[kind] });
 
 const cloudflare = () => {
     const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -162,9 +175,9 @@ export const aiPresentationRouter = createTRPCRouter({
     // Size and type are checked (BAD_REQUEST AI_TOO_LARGE / AI_BAD_IMAGE) before a use is taken.
     tableFromPhoto: proProcedure
         .input(z.object({
-            imageBase64: z.string().min(16).max(4_000_000), // the real cap (1.5 MB of base64) is AI_TOO_LARGE below
+            imageBase64: mediaBase64("AI_BAD_IMAGE"), // over 4 M chars: AI_TOO_LARGE; the real cap (1.5 M) is checked below
             lang,
-            hint: z.object({ headers: z.array(z.string().trim().max(60)).min(1).max(12).optional() }).optional(),
+            hint: visionHintSchema.optional(),
         }))
         .mutation(({ ctx, input }) => {
             const img = checkVisionImage(input.imageBase64);
@@ -175,7 +188,7 @@ export const aiPresentationRouter = createTRPCRouter({
     // (BAD_REQUEST AI_TOO_LARGE / AI_BAD_AUDIO) before a use is taken. Neither the audio nor the text is logged.
     transcribe: proProcedure
         .input(z.object({
-            audioBase64: z.string().min(16).max(4_000_000), // the real cap (3 MB of base64) is AI_TOO_LARGE below
+            audioBase64: mediaBase64("AI_BAD_AUDIO"), // over 4 M chars: AI_TOO_LARGE; the real caps (3 M WAV, 1.2 M else) below
             mime: z.string().max(100), // a hint only: the container is read from the bytes
             lang: voiceLang,
             durationMs: z.number().int().min(0).max(3_600_000).optional(), // the recorder's length; checked as well
@@ -198,7 +211,7 @@ export const aiPresentationRouter = createTRPCRouter({
             const p = prepareVoice(input.target, input.transcript, input.target === "rows" ? input.headers : undefined);
             return withUse(ctx, "text", async () => {
                 const l = resolveLang(input.lang, input.transcript);
-                const out = await callGroqJSON(groq(), await messages(ctx, l, p.user), voiceOutSchema[input.target], { maxTokens: VOICE_BUDGET.maxTokens });
+                const out = await callGroqJSON(groq(), await messages(ctx, l, p.user), voiceOutSchema[input.target], { maxTokens: VOICE_BUDGET.maxTokens[input.target] });
                 return finishVoice(out, p);
             });
         }),

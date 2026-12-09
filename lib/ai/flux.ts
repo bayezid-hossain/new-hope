@@ -1,6 +1,11 @@
+import { isCloudflareDailyLimit, sharedLimit } from "./vision-table";
+
 const FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 
-/** Cloudflare Workers AI FLUX.1 schnell. Returns the base64 JPEG. Any failure throws Error("AI_BUSY"). */
+/**
+ * Cloudflare Workers AI FLUX.1 schnell. Returns the base64 JPEG. Cloudflare's daily allocation used up throws
+ * TOO_MANY_REQUESTS AI_SHARED_LIMIT; any other failure throws Error("AI_BUSY").
+ */
 export async function generateFluxImage(
     prompt: string,
     o: { accountId: string; token: string; fetch?: typeof fetch; steps?: number; timeoutMs?: number },
@@ -21,6 +26,7 @@ export async function generateFluxImage(
     const j = await res.json().catch(() => null);
     if (!res.ok || !j?.success || !j?.result?.image) {
         console.warn("[ai] flux error:", res.status, JSON.stringify(j?.errors ?? null));
+        if (!res.ok && isCloudflareDailyLimit(res.status, Number(j?.errors?.[0]?.code) || 0)) throw sharedLimit();
         throw new Error("AI_BUSY");
     }
     return j.result.image as string;

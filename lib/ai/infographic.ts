@@ -110,6 +110,6 @@ export function infographicUser(topic: string, context: string | undefined, layo
             : `Pick the layout that fits the topic best: cycle (a repeating routine), steps (a procedure in order), timeline (by day/week/month), comparison (2-3 options or do/don't), tableCards (key figures in a small table plus cards). Shapes: ${INFOGRAPHIC_LAYOUTS.map((l) => SHAPES[l]).join(" | ")}`,
         `Icon is one of: ${INFOGRAPHIC_ICONS.join(", ")}. Pick the icon that matches each item.`,
         `Headings at most ${INFOGRAPHIC_CAPS.heading} chars, bodies at most ${INFOGRAPHIC_CAPS.body} chars.`,
-        "Phone numbers in the context appear as tokens like [P1]; leave them out.",
+        "Phone numbers in the context appear as tokens like [P1]. Use one only where a phone number belongs, and copy the token exactly (e.g. [P1]); never change, translate or invent one.",
     ].filter(Boolean).join(" ");
 }

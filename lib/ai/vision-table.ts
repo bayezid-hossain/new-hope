@@ -23,6 +23,21 @@ const extrasFor = (model: string) => (model.startsWith("@cf/qwen/") ? { chat_tem
 export const VISION_CAPS = { rows: 60, cols: 12, cellChars: 200, imageChars: 1_500_000 };
 
 export type VisionHint = { headers?: string[] };
+/** The procedure's hint input: 1-12 headers of 1-60 chars (an empty header would ask for a nameless column). */
+export const visionHintSchema = z.object({ headers: z.array(z.string().trim().min(1).max(60)).min(1).max(12).optional() });
+
+/**
+ * Cloudflare's shared daily free allocation is used up: error code 4006 (or 3036, its older name) or HTTP 429.
+ * 429 with code 3040 is "capacity temporarily exceeded" on one model: the next model is tried instead.
+ * Shared by vision (here) and flux. Throws TOO_MANY_REQUESTS AI_SHARED_LIMIT (the user's use is refunded by withUse).
+ */
+export function isCloudflareDailyLimit(status: number, code: number): boolean {
+    return code === 4006 || code === 3036 || (status === 429 && code !== 3040);
+}
+export const sharedLimit = () => new TRPCError({ code: "TOO_MANY_REQUESTS", message: "AI_SHARED_LIMIT" });
+
+// 4xx statuses that are about the account, the model or the request rate, not the image.
+const NOT_THE_IMAGE = new Set([401, 403, 404, 408, 429]);
 export type VisionOpts = {
     accountId: string;
     token: string;
@@ -97,7 +112,9 @@ function replyOf(j: any): unknown {
 /**
  * Reads a table from a photo with Cloudflare Workers AI vision models.
  * Provider error, network error, timeout or unusable output: next model (no retry on the same model: each call costs neurons).
- * All models failing throws Error("AI_INVALID") when a model answered with unusable output, else Error("AI_BUSY").
+ * Cloudflare's daily allocation used up (see isCloudflareDailyLimit): TOO_MANY_REQUESTS AI_SHARED_LIMIT at once.
+ * Every model refusing the image (a 4xx other than 401/403/404/408/429): BAD_REQUEST AI_BAD_IMAGE (refunded).
+ * All models failing otherwise throws Error("AI_INVALID") when a model answered with unusable output, else Error("AI_BUSY").
  * Never logs the image, the reply or cell text (register photos carry farmers' phone numbers): only model, status and error code.
  */
 export async function callVisionTable(imageBase64: string, hint: VisionHint | undefined, opts: VisionOpts): Promise<{ rows: string[][] }> {
@@ -116,6 +133,7 @@ export async function callVisionTable(imageBase64: string, hint: VisionHint | un
         ...extrasFor(model),
     });
     let invalid = false;
+    let refused = 0;
     const failures: string[] = [];
     for (const model of VISION_MODELS) {
         const left = deadline - Date.now();
@@ -135,7 +153,13 @@ export async function callVisionTable(imageBase64: string, hint: VisionHint | un
             continue;
         }
         if (!res.ok || j?.success === false) {
-            failures.push(`${model}: HTTP ${res.status} code ${Number(j?.errors?.[0]?.code) || "-"}`);
+            const code = Number(j?.errors?.[0]?.code) || 0;
+            failures.push(`${model}: HTTP ${res.status} code ${code || "-"}`);
+            if (isCloudflareDailyLimit(res.status, code)) {
+                console.warn("[ai] vision: Cloudflare daily allocation used up:", failures.join("; "));
+                throw sharedLimit();
+            }
+            if (res.status >= 400 && res.status < 500 && !NOT_THE_IMAGE.has(res.status)) refused++;
             continue;
         }
         invalid = true; // the model answered: neurons were spent
@@ -144,5 +168,6 @@ export async function callVisionTable(imageBase64: string, hint: VisionHint | un
         failures.push(`${model}: unusable output`);
     }
     console.warn("[ai] vision failed:", failures.join("; "));
+    if (!invalid && refused === VISION_MODELS.length) throw bad("AI_BAD_IMAGE");
     throw new Error(invalid ? "AI_INVALID" : "AI_BUSY");
 }
