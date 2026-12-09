@@ -41,15 +41,23 @@ export function isCloudflareDailyLimit(status: number, code: number): boolean {
 export const sharedLimit = () => new TRPCError({ code: "TOO_MANY_REQUESTS", message: "AI_SHARED_LIMIT" });
 
 // 4xx statuses that are about the account, the model or the request rate, not the image.
+/**
+ * qwen takes 15-44 s on a 12-21 row register (Dec 2026), so it gets up to 40 s; the fallback gets what is left of a
+ * 52 s deadline (the route's maxDuration is 60 s; the rest is for the quota queries), and is skipped under 8 s.
+ */
+export const VISION_TIMING = { deadlineMs: 52_000, primaryMs: 40_000, minFallbackMs: 8_000 };
+
 const NOT_THE_IMAGE = new Set([401, 403, 404, 408, 429]);
 export type VisionOpts = {
     accountId: string;
     token: string;
     fetch?: typeof fetch;
-    /** All models together (default 45 s, under the route's 60 s maxDuration). */
+    /** All models together (default VISION_TIMING.deadlineMs). */
     deadlineMs?: number;
-    /** Per request (default 30 s), cut to what is left of the deadline. */
+    /** The first model's request (default VISION_TIMING.primaryMs), cut to what is left of the deadline. */
     timeoutMs?: number;
+    /** A fallback model is only tried with at least this much of the deadline left (default VISION_TIMING.minFallbackMs). */
+    minFallbackMs?: number;
     lang?: "en" | "bn";
     mime?: string;
 };
@@ -156,13 +164,15 @@ export function applyMerges(rows: string[][], merges: TableMerge[], minRow = 0):
 }
 
 const IDENTITY_HEADER = /name|farmer|farm|খামার|নাম/i;
+const SUMMARY = /^\s*(total|grand\s*total|sub\s*total|sum|মোট|সর্বমোট|সাব\s*টোটাল)\s*:?\s*$/i;
 const NUMBER_LIKE = /^[\s\d০-৯.,:/%+\-()৳$]*$/;
 
 /**
  * Safety net for models that repeat a merged cell's text or leave its rows blank without reporting the merge: in the
  * first 1-2 identity columns (header mentions name/farmer/farm/খামার/নাম; column 0 when neither header does), a
  * non-empty text followed in consecutive data rows by the same text or by empty cells becomes one vertical merge
- * (repeats blanked, an existing merge of that column extended). Numeric-looking columns
+ * (repeats blanked, an existing merge of that column extended). An empty cell does not continue the name in a
+ * total/summary row (a cell reads total, sub total, sum, মোট...) or a row whose numeric columns are all empty. Numeric-looking columns
  * (most cells digits, dates, amounts) are left alone: equal numbers in a row are usually separate cells.
  * A run in the second identity column stops where the first one's group changes. Row 0 (the header) is never merged.
  */
@@ -176,6 +186,14 @@ export function mergeRepeats(table: VisionTable): VisionTable {
         return vals.length > 0 && vals.filter((v) => NUMBER_LIKE.test(v)).length * 2 < vals.length;
     });
     if (!cols.length) return table;
+    // numeric columns: most non-empty data cells digits, dates or amounts
+    const numericCols = rows[0].map((_, c) => c).filter((c) => {
+        const vals = rows.slice(1).map((r) => r[c]).filter((v) => v !== "");
+        return vals.length > 0 && vals.filter((v) => NUMBER_LIKE.test(v)).length * 2 >= vals.length;
+    });
+    // a blank-name row may join the name above unless it is a total/summary row or carries no numbers at all
+    const canContinue = rows.map((row, r) => r > 0 && !row.some((v) => SUMMARY.test(v))
+        && (!numericCols.length || numericCols.some((c) => row[c] !== "")));
     let merges = [...table.merges];
     const out = rows.map((r) => [...r]);
     // group id per row of the previous identity column (runs in the next one do not cross it)
@@ -197,7 +215,7 @@ export function mergeRepeats(table: VisionTable): VisionTable {
         for (let r = 2; r <= rows.length; r++) {
             // the same text again, or an empty cell under it (a model that left a merged cell's rows blank)
             const same = r < rows.length && !blocked[r] && !blocked[start] && groups[r] === groups[start]
-                && text(start) !== "" && (text(r) === text(start) || (text(r) === "" && owner[r] < 0));
+                && text(start) !== "" && (text(r) === text(start) || (text(r) === "" && owner[r] < 0 && canContinue[r]));
             if (same) continue;
             const end = r - 1;
             if (end > start && text(start) !== "") {
@@ -301,7 +319,7 @@ function replyOf(j: any): unknown {
  */
 export async function callVisionTable(imageBase64: string, hint: VisionHint | undefined, opts: VisionOpts): Promise<VisionTable> {
     const f = opts.fetch ?? fetch;
-    const deadline = Date.now() + (opts.deadlineMs ?? 45000);
+    const deadline = Date.now() + Math.min(opts.deadlineMs ?? VISION_TIMING.deadlineMs, VISION_TIMING.deadlineMs);
     const body = (model: string) => ({
         messages: [{
             role: "user",
@@ -317,9 +335,9 @@ export async function callVisionTable(imageBase64: string, hint: VisionHint | un
     let invalid = false;
     let refused = 0;
     const failures: string[] = [];
-    for (const model of VISION_MODELS) {
+    for (const [i, model] of VISION_MODELS.entries()) {
         const left = deadline - Date.now();
-        if (left <= 0) { failures.push("deadline"); break; }
+        if (left <= 0 || (i > 0 && left < (opts.minFallbackMs ?? VISION_TIMING.minFallbackMs))) { failures.push("deadline"); break; }
         let res: any;
         let j: any;
         try {
@@ -327,7 +345,7 @@ export async function callVisionTable(imageBase64: string, hint: VisionHint | un
                 method: "POST",
                 headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
                 body: JSON.stringify(body(model)),
-                signal: AbortSignal.timeout(Math.min(opts.timeoutMs ?? 30000, left)),
+                signal: AbortSignal.timeout(i === 0 ? Math.min(opts.timeoutMs ?? VISION_TIMING.primaryMs, left) : left),
             });
             j = await res.json().catch(() => null);
         } catch (e) {

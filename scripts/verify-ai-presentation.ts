@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { callGroqJSON } from "../lib/ai/groq-json";
 import { generateFluxImage } from "../lib/ai/flux";
-import { VISION_CAPS, VISION_MODELS, applyMerges, callVisionTable, checkVisionImage, mergeRepeats, normalizeTable, visionHintSchema } from "../lib/ai/vision-table";
+import { VISION_CAPS, VISION_MODELS, VISION_TIMING, applyMerges, callVisionTable, checkVisionImage, mergeRepeats, normalizeTable, visionHintSchema } from "../lib/ai/vision-table";
 import { dhakaDay, refundUse, takeGlobalUse, takeUse, utcDay, withUse } from "../lib/ai/quota";
 import { PHONE_HEAD, createRedactor, dropPhoneColumns } from "../lib/ai/redact";
 import { keepGroundedBullets, slideNumbers } from "../lib/ai/number-check";
@@ -287,6 +287,43 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
             assert.ok(Date.now() - t0 < 1000, "deadline");
         }
 
+        // timing: qwen gets up to 40 s, the fallback what is left of a 52 s deadline, and is skipped under 8 s
+        {
+            assert.deepEqual(VISION_TIMING, { deadlineMs: 52_000, primaryMs: 40_000, minFallbackMs: 8_000 });
+            const realNow = Date.now, realTimeout = AbortSignal.timeout;
+            let now = 1_000_000;
+            const timeouts: number[] = [];
+            const clocked = (m1Takes: number) => (async (url: string) => {
+                const model = url.split("/ai/run/")[1];
+                if (model === m1) { now += m1Takes; return { ok: false, status: 500, json: async () => ({ success: false, errors: [{ code: 3040 }] }) }; }
+                return { ok: true, status: 200, json: async () => ({ success: true, result: { response: { rows: [["ok"]] } } }) };
+            }) as any;
+            Date.now = () => now;
+            AbortSignal.timeout = ((ms: number) => { timeouts.push(ms); return realTimeout.call(AbortSignal, 60_000); }) as any;
+            try {
+                // qwen failed after 41 s: llama gets the 11 s left
+                assert.deepEqual(await callVisionTable(JPEG, undefined, o(clocked(41_000))), { rows: [["ok"]], merges: [] });
+                assert.deepEqual(timeouts, [40_000, 11_000]);
+                // a longer deadline asked for is capped at 52 s
+                timeouts.length = 0;
+                await callVisionTable(JPEG, undefined, o(clocked(41_000), { deadlineMs: 90_000 }));
+                assert.deepEqual(timeouts, [40_000, 11_000]);
+                // under 8 s left: the fallback is skipped, AI_BUSY
+                timeouts.length = 0;
+                await assert.rejects(callVisionTable(JPEG, undefined, o(clocked(45_000))), /AI_BUSY/);
+                assert.deepEqual(timeouts, [40_000]);
+            } finally { Date.now = realNow; AbortSignal.timeout = realTimeout; }
+            // real timers: a hung qwen is cut at its own timeout, and the fallback is not held to it
+            seen.length = 0;
+            const t0 = Date.now();
+            assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ delayMs: 5000 }], [m2]: [{ delayMs: 300, result: { response: { rows: [["late"]] } } }] }), { deadlineMs: 700, timeoutMs: 200, minFallbackMs: 150 })),
+                { rows: [["late"]], merges: [] });
+            assert.ok(Date.now() - t0 < 1000);
+            seen.length = 0;
+            await assert.rejects(callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ delayMs: 5000 }], [m2]: [{ result: { response: { rows: [["x"]] } } }] }), { deadlineMs: 300, timeoutMs: 250, minFallbackMs: 150 })), /AI_BUSY/);
+            assert.deepEqual(seen.map((x) => x.url.split("/ai/run/")[1]), [m1]);
+        }
+
         // hint headers: the model is told the columns; the result has exactly those columns, headers first
         seen.length = 0;
         const headers = ["Farm Name", "Birds", "Generator"];
@@ -358,6 +395,14 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
                 { rows: [["Farmer", "DOC", "Stock"], ["", "9", "1.00"], ["K", "1", "186.00"], ["", "2", ""], ["", "3", ""], ["L", "4", "5.00"]], merges: [{ r: 2, c: 0, rowSpan: 3, colSpan: 1 }] });
             // ...but not into a cell already in another merge
             assert.deepEqual(mergeRepeats({ rows: [["Farmer", "n"], ["K", "1"], ["L", "2"], ["", "3"]], merges: [{ r: 2, c: 0, rowSpan: 2, colSpan: 1 }] }).merges, [{ r: 2, c: 0, rowSpan: 2, colSpan: 1 }]);
+            // no blank continuation into a total/summary row (any column), or a row whose numeric columns are all empty
+            for (const word of ["Total", " grand total ", "Sub Total", "SUBTOTAL", "sum", "মোট", "সর্বমোট", "সাব টোটাল"]) {
+                assert.deepEqual(mergeRepeats({ rows: [["Farmer", "Note", "DOC"], ["K", "", "1"], ["", "", "2"], ["", word, "3"]], merges: [] }).merges, [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }], word);
+            }
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer", "Note", "DOC", "Age"], ["K", "a", "1", "5"], ["", "b", "2", ""], ["", "c", "", ""]], merges: [] }).merges, [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }]);
+            // "Total" inside a longer cell is not a summary row; a repeated name still merges into a row with no numbers
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer", "Note", "DOC"], ["K", "", "1"], ["", "Total feed ok", "2"]], merges: [] }).merges, [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }]);
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer", "DOC"], ["K", "1"], ["K", ""]], merges: [] }).merges, [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }]);
             // identity column found by header (Bangla too), column 0 is a numeric serial: left alone
             assert.deepEqual(mergeRepeats({ rows: [["ক্রম", "খামারির নাম", "মুরগি"], ["১", "করিম", "৫০০"], ["১", "করিম", "৫০০"]], merges: [] }),
                 { rows: [["ক্রম", "খামারির নাম", "মুরগি"], ["১", "করিম", "৫০০"], ["১", "", "৫০০"]], merges: [{ r: 1, c: 1, rowSpan: 2, colSpan: 1 }] });
