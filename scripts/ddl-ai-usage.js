@@ -1,4 +1,5 @@
-// Idempotent DDL for the ai_usage table (presentation AI daily limits).
+// Idempotent DDL for the ai_usage table (presentation AI daily limits, per user, Asia/Dhaka day) and the
+// ai_global_usage table (account-wide daily caps for the shared Cloudflare account, UTC day).
 // Dev: node scripts/ddl-ai-usage.js
 // Prod: only after a backup (node scripts/db-backup.js) and with ALLOW_PROD=1.
 require("dotenv").config();
@@ -18,8 +19,15 @@ const { Pool } = require("@neondatabase/serverless");
         count integer NOT NULL DEFAULT 0,
         PRIMARY KEY (user_id, day, kind)
     )`);
-    const r = await pool.query(`SELECT count(*)::int n FROM information_schema.tables WHERE table_name='ai_usage'`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS ai_global_usage (
+        day date NOT NULL,
+        kind text NOT NULL,
+        count integer NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, kind)
+    )`);
+    const has = async (t) => (await pool.query(`SELECT count(*)::int n FROM information_schema.tables WHERE table_name=$1`, [t])).rows[0].n === 1;
     console.log("host:", new URL(url).hostname.split(".")[0]);
-    console.log("ai_usage present:", r.rows[0].n === 1);
+    console.log("ai_usage present:", await has("ai_usage"));
+    console.log("ai_global_usage present:", await has("ai_global_usage"));
     await pool.end();
 })().catch((e) => { console.error(e.message || e); process.exit(1); });
