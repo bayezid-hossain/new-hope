@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { z } from "zod";
 import { callGroqJSON } from "../lib/ai/groq-json";
 import { generateFluxImage } from "../lib/ai/flux";
-import { VISION_CAPS, VISION_MODELS, callVisionTable, checkVisionImage, visionHintSchema } from "../lib/ai/vision-table";
+import { VISION_CAPS, VISION_MODELS, applyMerges, callVisionTable, checkVisionImage, mergeRepeats, normalizeTable, visionHintSchema } from "../lib/ai/vision-table";
 import { dhakaDay, refundUse, takeGlobalUse, takeUse, utcDay, withUse } from "../lib/ai/quota";
 import { PHONE_HEAD, createRedactor, dropPhoneColumns } from "../lib/ai/redact";
 import { keepGroundedBullets, slideNumbers } from "../lib/ai/number-check";
@@ -235,7 +235,7 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
         // request shape: first model, bearer token, chat messages with the image as a data URI
         seen.length = 0;
         const fenced = "```json\n{\"rows\":[[\"Farm\",\"Qty\"],[\"Karim\",\"4,000\"]]}\n```";
-        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: fenced } }] }))), { rows: [["Farm", "Qty"], ["Karim", "4,000"]] });
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: fenced } }] }))), { rows: [["Farm", "Qty"], ["Karim", "4,000"]], merges: [] });
         assert.equal(seen[0].url, `https://api.cloudflare.com/client/v4/accounts/acc/ai/run/${m1}`);
         assert.equal((seen[0] as any).auth, "Bearer tok");
         const content = seen[0].body.messages.at(-1).content;
@@ -247,30 +247,34 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
         seen.length = 0;
         await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ status: 500 }], [m2]: [{ result: { response: "{\"rows\":[[\"A\"]]}" } }] })));
         assert.equal(seen[1].body.chat_template_kwargs, undefined);
+        // qwen is asked for merged cells; llama (worse when asked) gets the rows-only prompt
+        const promptOf = (i: number) => seen[i].body.messages.at(-1).content.find((c: any) => c.type === "text").text;
+        assert.match(promptOf(0), /merges/);
+        assert.doesNotMatch(promptOf(1), /merges/);
         // Bangla kept as written, NFC-normalized (ড় may arrive as ড + nukta)
         assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: { rows: [["এলাকা"], ["ফুলবাড়িয়া"], ["৪,০০০"]] } } }] }))),
-            { rows: [["এলাকা"], ["ফুলবাড়িয়া"], ["৪,০০০"]] });
+            { rows: [["এলাকা"], ["ফুলবাড়িয়া"], ["৪,০০০"]], merges: [] });
 
         // the reply may already be parsed JSON, or OpenAI-shaped; <think> blocks stripped
-        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: { rows: [["A"], ["1"]] } } }] }))), { rows: [["A"], ["1"]] });
-        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { choices: [{ message: { content: "<think>hmm</think>{\"rows\":[[\"A\"]]}" } }] } }] }))), { rows: [["A"]] });
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: { rows: [["A"], ["1"]] } } }] }))), { rows: [["A"], ["1"]], merges: [] });
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { choices: [{ message: { content: "<think>hmm</think>{\"rows\":[[\"A\"]]}" } }] } }] }))), { rows: [["A"]], merges: [] });
 
         // normalized: numbers and nulls to strings, ragged rows padded, empty rows dropped, caps applied
         const messy = { rows: [["Name", "Qty", "Area"], ["Karim", 4000, null], [], ["", " ", ""], ["Rahim"], ["  Salma  ", "x".repeat(250), "c", "extra"]] };
         assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: messy } }] }))),
-            { rows: [["Name", "Qty", "Area", ""], ["Karim", "4000", "", ""], ["Rahim", "", "", ""], ["Salma", "x".repeat(200), "c", "extra"]] });
+            { rows: [["Name", "Qty", "Area", ""], ["Karim", "4000", "", ""], ["Rahim", "", "", ""], ["Salma", "x".repeat(200), "c", "extra"]], merges: [] });
         const huge = { rows: Array.from({ length: 80 }, (_, i) => Array.from({ length: 15 }, (_, j) => `${i}.${j}`)) };
         const capped = await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: huge } }] })));
         assert.equal(capped.rows.length, VISION_CAPS.rows);
         assert.ok(capped.rows.every((r) => r.length === VISION_CAPS.cols));
-        assert.deepEqual(VISION_CAPS, { rows: 60, cols: 12, cellChars: 200, imageChars: 1_500_000 });
+        assert.deepEqual(VISION_CAPS, { rows: 60, cols: 12, cellChars: 200, imageChars: 1_500_000, merges: 200 });
         // no table: empty rows, not an error
-        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: "{\"rows\":[]}" } }] }))), { rows: [] });
+        assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: "{\"rows\":[]}" } }] }))), { rows: [], merges: [] });
 
         // fallback: provider error, network error or unusable output on the first model -> second model
         for (const first of [{ status: 500 }, { throws: true }, { result: { response: "{\"rows\":[\"a,b\",\"c,d\"]}" } }, { result: { response: "sorry, no JSON" } }] as Reply[]) {
             seen.length = 0;
-            assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [first], [m2]: [{ result: { response: "{\"rows\":[[\"ok\"]]}" } }] }))), { rows: [["ok"]] });
+            assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [first], [m2]: [{ result: { response: "{\"rows\":[[\"ok\"]]}" } }] }))), { rows: [["ok"]], merges: [] });
             assert.deepEqual(seen.map((s) => s.url.split("/ai/run/")[1]), [m1, m2]);
         }
         await assert.rejects(callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ status: 403 }], [m2]: [{ throws: true }] }))), /AI_BUSY/);
@@ -287,10 +291,86 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
         seen.length = 0;
         const headers = ["Farm Name", "Birds", "Generator"];
         const filled = await callVisionTable(JPEG, { headers }, o(cf({ [m1]: [{ result: { response: { rows: [["farm name", "birds", "generator"], ["Jelly", "6,000", "yes", "stray"], ["Akin", "1,400"]] } } }] })));
-        assert.deepEqual(filled, { rows: [headers, ["Jelly", "6,000", "yes"], ["Akin", "1,400", ""]] });
+        assert.deepEqual(filled, { rows: [headers, ["Jelly", "6,000", "yes"], ["Akin", "1,400", ""]], merges: [] });
         assert.match(seen[0].body.messages.at(-1).content.find((c: any) => c.type === "text").text, /"Farm Name","Birds","Generator"/);
         // model left the header row out: headers are put in front, no data row lost
-        assert.deepEqual(await callVisionTable(JPEG, { headers: ["A", "B"] }, o(cf({ [m1]: [{ result: { response: { rows: [["1", "2"]] } } }] }))), { rows: [["A", "B"], ["1", "2"]] });
+        assert.deepEqual(await callVisionTable(JPEG, { headers: ["A", "B"] }, o(cf({ [m1]: [{ result: { response: { rows: [["1", "2"]] } } }] }))), { rows: [["A", "B"], ["1", "2"]], merges: [] });
+
+        // merged cells: the model's merges are kept, covered cells blanked, bad merges dropped
+        {
+            const reply = {
+                rows: [["Farmer", "DOC", "Age", "Stock"], ["MAIMUNA", "1200", "1", "186.00"], ["x", "1200", "16", "y"], ["", "1480", "30", ""], ["RABBY", "1200", "4", "10.00"]],
+                merges: [
+                    { r: 1, c: 0, rowSpan: 3, colSpan: 1 }, { r: "1", c: 3, rowSpan: 3 }, // string numbers coerced, colSpan defaults to 1
+                    { r: 2, c: 0, rowSpan: 2, colSpan: 2 }, // overlaps the first: dropped
+                    { r: 4, c: 0, rowSpan: 2, colSpan: 1 }, // past the last row: dropped
+                    { r: 0, c: 3, rowSpan: 1, colSpan: 2 }, // past the last column: dropped
+                    { r: 4, c: 1 }, { r: 4, c: 2, rowSpan: 0, colSpan: 2 }, { r: -1, c: 0, rowSpan: 2 }, "junk", null, // 1x1, zero span, negative, junk
+                ],
+            };
+            seen.length = 0;
+            const got = await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: reply } }] })));
+            assert.deepEqual(got, {
+                rows: [["Farmer", "DOC", "Age", "Stock"], ["MAIMUNA", "1200", "1", "186.00"], ["", "1200", "16", ""], ["", "1480", "30", ""], ["RABBY", "1200", "4", "10.00"]],
+                merges: [{ r: 1, c: 0, rowSpan: 3, colSpan: 1 }, { r: 1, c: 3, rowSpan: 3, colSpan: 1 }],
+            });
+            const prompt = seen[0].body.messages.at(-1).content.find((c: any) => c.type === "text").text;
+            assert.match(prompt, /"merges"/); assert.match(prompt, /Do NOT repeat/);
+            // merges missing or not an array: rows still used
+            assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: { rows: [["A"], ["1"]], merges: "none" } } }] }))), { rows: [["A"], ["1"]], merges: [] });
+
+            // applyMerges: overlap, bounds, cap, covered cells blanked, minRow, input untouched
+            const grid = [["a", "b", "c"], ["d", "e", "f"], ["g", "h", "i"]];
+            const am = applyMerges(grid, [{ r: 0, c: 0, rowSpan: 2, colSpan: 2 }, { r: 1, c: 1, rowSpan: 2, colSpan: 1 }, { r: 1, c: 2, rowSpan: 2, colSpan: 1 }, { r: 2, c: 0, rowSpan: 1, colSpan: 4 }]);
+            assert.deepEqual(am, { rows: [["a", "", "c"], ["", "", "f"], ["g", "h", ""]], merges: [{ r: 0, c: 0, rowSpan: 2, colSpan: 2 }, { r: 1, c: 2, rowSpan: 2, colSpan: 1 }] });
+            assert.equal(grid[0][1], "b");
+            assert.deepEqual(applyMerges(grid, [{ r: 0, c: 0, rowSpan: 2, colSpan: 1 }], 1).merges, []);
+            const tall = Array.from({ length: 60 }, () => Array(12).fill("v"));
+            const many = Array.from({ length: 30 }, (_, i) => Array.from({ length: 12 }, (_, j) => ({ r: i * 2, c: j, rowSpan: 2, colSpan: 1 }))).flat();
+            assert.equal(applyMerges(tall, many).merges.length, 200);
+
+            // header hint: merges follow the header columns; ones past them or on the header row are dropped;
+            // the model's header row present or not, the row index follows
+            const hh = ["Farmer", "DOC"];
+            assert.deepEqual(normalizeTable([["Farmer", "DOC", "Extra"], ["K", "1", "z"], ["", "2", ""]], [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }, { r: 1, c: 2, rowSpan: 2, colSpan: 1 }, { r: 0, c: 0, rowSpan: 1, colSpan: 2 }, { r: 1, c: 1, rowSpan: 1, colSpan: 2 }], hh),
+                { rows: [hh, ["K", "1"], ["", "2"]], merges: [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }] }); // c 1 colSpan 2 cut to the 2 columns: 1x1, dropped
+            assert.deepEqual(normalizeTable([["K", "1"], ["", "2"]], [{ r: 0, c: 0, rowSpan: 2, colSpan: 1 }], hh),
+                { rows: [hh, ["K", "1"], ["", "2"]], merges: [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }] });
+            // dropped empty rows: spans shrink; a short row (covered cells left out) gets "" at the covered column
+            assert.deepEqual(normalizeTable([["Farmer", "DOC", "Age"], ["K", "1", "5"], ["", "", ""], ["2", "6"], ["L", "3", "7"]], [{ r: 1, c: 0, rowSpan: 3, colSpan: 1 }]),
+                { rows: [["Farmer", "DOC", "Age"], ["K", "1", "5"], ["", "2", "6"], ["L", "3", "7"]], merges: [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }] });
+            // row cap: a merge cut by the cap is shortened; one starting past it dropped
+            const capRows = [["Name", "n"], ...Array.from({ length: 70 }, (_, i) => [`F${i}`, String(i)])];
+            const capped2 = normalizeTable(capRows, [{ r: 58, c: 0, rowSpan: 5, colSpan: 1 }, { r: 65, c: 0, rowSpan: 2, colSpan: 1 }]);
+            assert.deepEqual(capped2.merges, [{ r: 58, c: 0, rowSpan: 2, colSpan: 1 }]);
+
+            // safety net: a repeated farmer name in consecutive rows becomes one merge; numeric columns untouched
+            const repeated = { rows: [["Farmer", "DOC", "Stock", "Updated"], ["MAIMUNA", "1200", "186.00", "29/11/2026"], ["MAIMUNA", "1200", "186.00", "29/11/2026"], ["MAIMUNA", "1480", "186.00", "29/11/2026"], ["ADIB", "1000", "117.00", "30/11/2026"], ["RABBY", "1200", "10.00", "26/11/2026"], ["RABBY", "1500", "10.00", "26/11/2026"]] };
+            assert.deepEqual(await callVisionTable(JPEG, undefined, o(cf({ [m1]: [{ result: { response: repeated } }] }))), {
+                rows: [["Farmer", "DOC", "Stock", "Updated"], ["MAIMUNA", "1200", "186.00", "29/11/2026"], ["", "1200", "186.00", "29/11/2026"], ["", "1480", "186.00", "29/11/2026"], ["ADIB", "1000", "117.00", "30/11/2026"], ["RABBY", "1200", "10.00", "26/11/2026"], ["", "1500", "10.00", "26/11/2026"]],
+                merges: [{ r: 1, c: 0, rowSpan: 3, colSpan: 1 }, { r: 5, c: 0, rowSpan: 2, colSpan: 1 }],
+            });
+            // an existing merge is extended over the repeats below it; a non-adjacent repeat is not merged
+            assert.deepEqual(mergeRepeats({ rows: [["Farm", "n"], ["K", "1"], ["", "2"], ["K", "3"], ["L", "4"], ["K", "5"]], merges: [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }] }),
+                { rows: [["Farm", "n"], ["K", "1"], ["", "2"], ["", "3"], ["L", "4"], ["K", "5"]], merges: [{ r: 1, c: 0, rowSpan: 3, colSpan: 1 }] });
+            // blank cells under a name (the merge not reported) join it; a blank first data row does not start one
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer", "DOC", "Stock"], ["", "9", "1.00"], ["K", "1", "186.00"], ["", "2", ""], ["", "3", ""], ["L", "4", "5.00"]], merges: [] }),
+                { rows: [["Farmer", "DOC", "Stock"], ["", "9", "1.00"], ["K", "1", "186.00"], ["", "2", ""], ["", "3", ""], ["L", "4", "5.00"]], merges: [{ r: 2, c: 0, rowSpan: 3, colSpan: 1 }] });
+            // ...but not into a cell already in another merge
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer", "n"], ["K", "1"], ["L", "2"], ["", "3"]], merges: [{ r: 2, c: 0, rowSpan: 2, colSpan: 1 }] }).merges, [{ r: 2, c: 0, rowSpan: 2, colSpan: 1 }]);
+            // identity column found by header (Bangla too), column 0 is a numeric serial: left alone
+            assert.deepEqual(mergeRepeats({ rows: [["ক্রম", "খামারির নাম", "মুরগি"], ["১", "করিম", "৫০০"], ["১", "করিম", "৫০০"]], merges: [] }),
+                { rows: [["ক্রম", "খামারির নাম", "মুরগি"], ["১", "করিম", "৫০০"], ["১", "", "৫০০"]], merges: [{ r: 1, c: 1, rowSpan: 2, colSpan: 1 }] });
+            // no identity header: column 0 only, and not when it is numeric
+            assert.deepEqual(mergeRepeats({ rows: [["Month", "Area"], ["Jan", "X"], ["Jan", "X"]], merges: [] }).merges, [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }]);
+            assert.deepEqual(mergeRepeats({ rows: [["Qty", "Area"], ["10", "X"], ["10", "X"]], merges: [] }).merges, []);
+            // second identity column: runs stay inside the first column's groups
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer", "Farm name", "n"], ["K", "Shed A", "1"], ["K", "Shed A", "2"], ["L", "Shed A", "3"]], merges: [] }),
+                { rows: [["Farmer", "Farm name", "n"], ["K", "Shed A", "1"], ["", "", "2"], ["L", "Shed A", "3"]], merges: [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }, { r: 1, c: 1, rowSpan: 2, colSpan: 1 }] });
+            // the header row is never merged into, and a header-only table is unchanged
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer"], ["Farmer"], ["Farmer"]], merges: [] }).merges, [{ r: 1, c: 0, rowSpan: 2, colSpan: 1 }]);
+            assert.deepEqual(mergeRepeats({ rows: [["Farmer"]], merges: [] }), { rows: [["Farmer"]], merges: [] });
+        }
 
         // nothing from the photo or the reply is logged (register photos carry farmers' phone numbers)
         {
@@ -635,7 +715,7 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
             await assert.rejects(withUse(db(false), "u", "vision", 10, () => callVisionTable("/9j/AAAA", undefined, { accountId: "a", token: "t", fetch: per({ [m1]: { status: 400 }, [m2]: { status: 400 } }) })),
                 (e: any) => e?.code === "BAD_REQUEST" && e.message === "AI_BAD_IMAGE");
             assert.ok(log.some((l) => /UPDATE ai_usage/.test(l)));
-            assert.deepEqual(await callVisionTable("/9j/AAAA", undefined, { accountId: "a", token: "t", fetch: per({ [m1]: { status: 429, code: 3040 }, [m2]: { status: 200, rows: [["A"]] } }) }), { rows: [["A"]] });
+            assert.deepEqual(await callVisionTable("/9j/AAAA", undefined, { accountId: "a", token: "t", fetch: per({ [m1]: { status: 429, code: 3040 }, [m2]: { status: 200, rows: [["A"]] } }) }), { rows: [["A"]], merges: [] });
         }
 
         // 5. zod size errors read AI_TOO_LARGE (the error formatter joins field messages)
