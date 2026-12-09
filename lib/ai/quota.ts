@@ -1,8 +1,8 @@
 import { TRPCError } from "@trpc/server";
 import { sql } from "drizzle-orm";
 
-/** "text" / "image" / "vision" are the daily uses; "*_try" count every attempt (kind is free text in ai_usage). */
-export type UseKind = "text" | "image" | "vision";
+/** "text" / "image" / "vision" / "voice" are the daily uses; "*_try" count every attempt (kind is free text in ai_usage). */
+export type UseKind = "text" | "image" | "vision" | "voice";
 export type AiKind = UseKind | `${UseKind}_try`;
 type Db = { execute: (q: any) => Promise<any> };
 
@@ -29,11 +29,11 @@ export async function refundUse(db: Db, userId: string, kind: AiKind, day: strin
 }
 
 /** Today's used counts. */
-export async function usage(db: Db, userId: string): Promise<{ text: number; image: number; vision: number }> {
+export async function usage(db: Db, userId: string): Promise<Record<UseKind, number>> {
     const r = await db.execute(sql`SELECT kind, count FROM ai_usage WHERE user_id = ${userId} AND day = ${dhakaDay()}`);
     const rows = rowsOf<{ kind: string; count: number }>(r);
     const of = (k: string) => Number(rows.find((x) => x.kind === k)?.count ?? 0);
-    return { text: of("text"), image: of("image"), vision: of("vision") };
+    return { text: of("text"), image: of("image"), vision: of("vision"), voice: of("voice") };
 }
 
 // Attempts per day, refunded or not: 3x the daily limit. Stops a client from looping on provider failures

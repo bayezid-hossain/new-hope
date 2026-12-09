@@ -29,3 +29,38 @@ export const draftUser = (facts: unknown, slides: unknown) =>
 
 export const rewriteUser = (mode: string, instruction: string | undefined, payload: unknown) =>
     `Rewrite (${mode}${instruction ? `: ${instruction}` : ""}). Keep every number and name unchanged. ${KEEP_TOKENS} Shape: {"text"?:string,"rows"?:string[][]}. Input: ${JSON.stringify(payload)}`;
+
+// ---------- voice to slide ----------
+
+const VOICE_SHAPES = {
+    bullets: 'Shape: {"bullets":string[]} with 2-6 short bullets (about 12 words each).',
+    rows: 'Shape: {"rows":string[][]}: the first row is the header row, then one row per item mentioned (a farm, a person, a day...).',
+    pairs: 'Shape: {"pairs":[{"problem":string,"solution":string}]}: one pair per problem mentioned, with the solution said for it ("" if none was said).',
+} as const;
+export type VoiceTarget = keyof typeof VOICE_SHAPES;
+
+export const voiceUser = (target: VoiceTarget, transcript: string, headers?: string[]) =>
+    [
+        "Turn this spoken note (speech-to-text: it may have filler words, repeats and recognition mistakes) into slide content.",
+        "Use only what was said. Never add a fact, name or number that was not said. Write spoken numbers as digits (\"four thousand\" or \"চার হাজার\" -> 4000).",
+        KEEP_TOKENS,
+        VOICE_SHAPES[target],
+        target === "rows" && headers?.length
+            ? `Use exactly these columns, in this order, as the header row: ${JSON.stringify(headers)}. Every row has ${headers.length} cells; "" when a value was not said.`
+            : "",
+        `Transcript: ${JSON.stringify(transcript)}`,
+    ].filter(Boolean).join(" ");
+
+// ---------- infographic ----------
+
+/** System prompt for infographics: general poultry guidance, not the officer's data. */
+export function infographicSystem(orgName: string, lang: Lang): string {
+    return [
+        `You make one-slide infographics for a poultry contract-farming officer of ${orgName.trim() || "the company"} in Bangladesh, to show to farmers and managers.`,
+        "Content must be practical and correct for broiler and layer farms in Bangladesh (climate, seasons, common breeds, local practice).",
+        "No invented statistics: no percentages, prices, survey figures or results. Use a number only when it is commonly accepted guidance (for example brooding temperature by week, vaccination day, stocking density), or when the officer's context gives it.",
+        "Short text: headings of 2-4 words, one sentence per body.",
+        lang === "bn" ? "Write in Bangla (বাংলা); keep units (°C, %, kg) and names like DOC, FCR, ND, IB, IBD, Gumboro as usually written." : "Write in English.",
+        "Reply with JSON only, exactly in the requested shape.",
+    ].join("\n");
+}
