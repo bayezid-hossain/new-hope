@@ -6,6 +6,7 @@ import Fuse from "fuse.js";
 import Groq from "groq-sdk";
 import { z } from "zod";
 import { createTRPCRouter, proProcedure } from "../init";
+import { aiPresentationRouter } from "./ai-presentation";
 
 const callAiWithFallback = async (groq: Groq, messages: any[]) => {
     // Fallback Model List (Order of preference)
@@ -230,6 +231,7 @@ export function matchFarmer(
 }
 
 export const aiRouter = createTRPCRouter({
+    presentation: aiPresentationRouter,
     extractFarmers: proProcedure
         .input(z.object({
             text: z.string(),
