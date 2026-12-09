@@ -9,6 +9,7 @@ import {
   jsonb,
   pgEnum,
   pgTable,
+  primaryKey,
   real,
   text,
   timestamp,
@@ -179,6 +180,14 @@ export const member = pgTable("member", {
   index("idx_member_user_id").on(t.userId),
 ]);
 
+
+// Per-officer daily AI usage (presentation AI). Day is the Asia/Dhaka calendar day.
+export const aiUsage = pgTable("ai_usage", {
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  day: date("day").notNull(),
+  kind: text("kind").notNull(), // "text" | "image"
+  count: integer("count").notNull().default(0),
+}, (t) => [primaryKey({ columns: [t.userId, t.day, t.kind] })]);
 
 // =========================================================
 // 4. DOMAIN (Farmers, Cycles, History, Logs)
