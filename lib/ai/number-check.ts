@@ -43,3 +43,37 @@ export function keepGroundedBullets<B extends { text: string; numbers?: string[]
         return toks.every((t) => t !== null && grounded(t, known));
     });
 }
+
+const cellNumber = (c: string): number | null => {
+    const t = toAscii(c).replace(/[,\s%৳]|BDT|Pcs|Ton/gi, "");
+    return /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : null;
+};
+const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+
+export type InsightSlideData = {
+    title: string;
+    categories?: string[];
+    series?: { name: string; values: (number | null)[] }[];
+    rows?: string[][];
+};
+
+/** Every number a slide gives the model, plus series and column totals and averages (models often quote them). */
+export function slideNumbers(s: InsightSlideData): string[] {
+    const out: string[] = [...numbersIn(s.title), ...(s.categories ?? []).flatMap(numbersIn)];
+    const addStats = (xs: number[]) => {
+        if (xs.length < 2) return;
+        out.push(String(sum(xs)), String(sum(xs) / xs.length));
+    };
+    for (const se of s.series ?? []) {
+        const vals = se.values.filter((v): v is number => v !== null);
+        out.push(...numbersIn(se.name), ...vals.map(String));
+        addStats(vals);
+    }
+    const rows = s.rows ?? [];
+    for (const r of rows) for (const c of r) out.push(...numbersIn(c));
+    const cols = Math.max(0, ...rows.map((r) => r.length));
+    for (let j = 0; j < cols; j++) {
+        addStats(rows.slice(1).map((r) => cellNumber(r[j] ?? "")).filter((v): v is number => v !== null));
+    }
+    return out;
+}

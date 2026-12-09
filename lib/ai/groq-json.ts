@@ -20,12 +20,12 @@ const cleanJsonText = (s: string) =>
  * API error or timeout: next model. Invalid JSON or schema mismatch: one retry on the same model, then next model.
  * All models failing throws Error("AI_BUSY").
  */
-export async function callGroqJSON<T>(
+export async function callGroqJSON<S extends z.ZodTypeAny>(
     groq: Pick<Groq, "chat">,
     messages: Msg[],
-    schema: z.ZodType<T>,
+    schema: S,
     opts: { maxTokens?: number; timeoutMs?: number; onUsage?: (u: GroqUsage) => void } = {},
-): Promise<T> {
+): Promise<z.output<S>> {
     let last: unknown = null;
     for (const model of TEXT_MODELS) {
         for (let attempt = 0; attempt < 2; attempt++) {
