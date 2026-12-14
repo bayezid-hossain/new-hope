@@ -2,9 +2,17 @@
 import { cycleHistory, cycles, farmer } from "@/db/schema";
 import { and, eq, gte, lte, ne } from "drizzle-orm";
 import { z } from "zod";
+import { getPresentationExtras, presentationExtrasInput, presentationExtrasSchema } from "@/lib/reports/presentation-extras";
 import { createTRPCRouter, proProcedure } from "../../init";
 
 export const officerReportsRouter = createTRPCRouter({
+    // Data for the presentation builder's automatic slides (feed delivered, capacity, empty farms, visits, problems,
+    // farmers added / deleted, buyers). The calling officer's farmers only; Asia/Dhaka months. See lib/reports/presentation-extras.
+    presentationExtras: proProcedure
+        .input(presentationExtrasInput)
+        .output(presentationExtrasSchema)
+        .query(({ ctx, input }) => getPresentationExtras(ctx.db, ctx.user.id, input)),
+
     getMonthlyDocPlacements: proProcedure
         .input(z.object({
             month: z.number().min(1).max(12),
