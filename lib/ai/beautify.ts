@@ -14,7 +14,7 @@ import { createRedactor, type Redactor } from "./redact";
  * dropped, no ALL-CAPS name or mid-sentence capitalised name dropped). Icons are mapped onto INFOGRAPHIC_ICONS.
  */
 
-export const BEAUTIFY_CAPS = { elements: 40, variants: 12, text: 300, actions: 6, words: 3, wordChars: 40, bullets: 6, bulletChars: 160 };
+export const BEAUTIFY_CAPS = { elements: 40, variants: 12, text: 600, textFallback: 300, actions: 6, words: 3, wordChars: 40, bullets: 8, bulletChars: 160 };
 /** ~0.4 prompt tokens per char of JSON; 8,000 chars of slide + instructions stay well under Groq's 8,000 TPM with 1,500 out. */
 export const BEAUTIFY_BUDGET = { maxTokens: 1500, promptChars: 8000 };
 
@@ -24,7 +24,7 @@ const BEAUTIFY_CHART_TYPES = ["bar", "line"] as const;
 
 const num = z.number().finite().transform((v) => Math.round(v));
 const shortStr = (n: number) => z.string().max(n);
-/** Longer text is cut to 300 chars (the model sees a 300-char excerpt; grounding uses the same excerpt). */
+/** Longer text is cut to 600 chars (the model sees that excerpt, or 300 chars when the slide is over budget; grounding uses the same excerpt). */
 const excerpt = z.string().max(5000).transform((s) => s.slice(0, BEAUTIFY_CAPS.text));
 
 export const beautifyElementSchema = z.object({
@@ -95,11 +95,27 @@ export function namesIn(s: string): string[] {
     return [...out];
 }
 
+/** List numbering at the start of a line ("1. ", "2) ") is layout, not a fact: bullets may drop it. */
+export const stripListNumbers = (s: string) => s.replace(/^(\s*)\d{1,2}[.)](?=\s)/gm, "$1");
+/** "January:" / "Problem:" at the start of a line: labels a rewrite must keep. */
+export const labelsIn = (s: string) => [...s.matchAll(/^\s*(?:[•\-*]\s*)?(?:\d{1,2}[.)]\s*)?([^\n:]{2,30}):/gm)].map((m) => m[1].trim().toLowerCase());
+/** A bracketed placeholder the model made up ("(issue)", "[farm name]"): no digit, and a word the source does not have. */
+export function madeUpPlaceholder(src: string, out: string): boolean {
+    const lower = src.toLowerCase();
+    return [...out.matchAll(/[([]([^)\]]{1,30})[)\]]/g)].some((m) => !/\d/.test(m[1]) && !src.includes(m[0]) && m[1].split(/\s+/).some((w) => w && !lower.includes(w.toLowerCase())));
+}
+
 /**
  * True when `out` keeps exactly the numbers of `src` (every number of `out` is one of `src`, written with the same value,
- * and every number of `src` is still in `out`) and every name of `src` (see namesIn) is still in `out`.
+ * and every number of `src` is still in `out`; list numbering "1." is not counted), every name of `src` (see namesIn)
+ * and every line label ("January:") of `src`, and adds no bracketed placeholder ("(issue)").
  */
 export function keepsFacts(src: string, out: string): boolean {
+    if (madeUpPlaceholder(src, out)) return false;
+    const lowerOut = out.toLowerCase();
+    if (!labelsIn(src).every((l) => lowerOut.includes(l))) return false;
+    src = stripListNumbers(src);
+    out = stripListNumbers(out);
     const a = numberSet(src);
     const b = numberSet(out);
     if ([...b].some((v) => !a.has(v)) || [...a].some((v) => !b.has(v))) return false;
@@ -108,36 +124,44 @@ export function keepsFacts(src: string, out: string): boolean {
 
 // ---------- prepare / finish ----------
 
-export type BeautifyPrepared = { slide: BeautifySlide; byId: Map<string, BeautifyElement>; user: string; redactor: Redactor };
+export type BeautifyPrepared = { slide: BeautifySlide; byId: Map<string, BeautifyElement>; user: string; redactor: Redactor; textCap: number };
 
 const tooLarge = () => new TRPCError({ code: "BAD_REQUEST", message: "AI_TOO_LARGE" });
 
-/** Masks phone numbers in the element texts, checks the budget (AI_TOO_LARGE before a use is taken), builds the prompt. */
+/**
+ * Masks phone numbers in the element texts, checks the budget (AI_TOO_LARGE before a use is taken), builds the prompt.
+ * Texts go in up to 600 characters; a slide over the budget is tried again with 300. `textCap` (returned to the app with
+ * the actions) says which: the app only lets the model rewrite texts it read in full.
+ */
 export function prepareBeautify(slide: BeautifySlide, user: (s: unknown) => string): BeautifyPrepared {
-    const redactor = createRedactor();
-    const compact = {
-        type: slide.type,
-        ...(slide.layout && { layout: slide.layout }),
-        variants: slide.variants,
-        size: [slide.width ?? 1280, slide.height ?? 720],
-        elements: slide.elements.map((e) => {
-            const { id, kind, x, y, w, h, ...rest } = e;
-            return {
-                id, kind, rect: [x, y, w, h],
-                ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== false)),
-                ...(e.text !== undefined && { text: redactor.text(e.text) }),
-            };
-        }),
-    };
-    if (JSON.stringify(compact).length > BEAUTIFY_BUDGET.promptChars) throw tooLarge();
-    return { slide, byId: new Map(slide.elements.map((e) => [e.id, e])), user: user(compact), redactor };
+    for (const cap of [BEAUTIFY_CAPS.text, BEAUTIFY_CAPS.textFallback]) {
+        const redactor = createRedactor();
+        const cut: BeautifySlide = { ...slide, elements: slide.elements.map((e) => (e.text !== undefined ? { ...e, text: e.text.slice(0, cap) } : e)) };
+        const compact = {
+            type: cut.type,
+            ...(cut.layout && { layout: cut.layout }),
+            variants: cut.variants,
+            size: [cut.width ?? 1280, cut.height ?? 720],
+            elements: cut.elements.map((e) => {
+                const { id, kind, x, y, w, h, ...rest } = e;
+                return {
+                    id, kind, rect: [x, y, w, h],
+                    ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== false)),
+                    ...(e.text !== undefined && { text: redactor.text(e.text) }),
+                };
+            }),
+        };
+        if (JSON.stringify(compact).length > BEAUTIFY_BUDGET.promptChars) continue;
+        return { slide: cut, byId: new Map(cut.elements.map((e) => [e.id, e])), user: user(compact), redactor, textCap: cap };
+    }
+    throw tooLarge();
 }
 
 const clean = (s: string, n: number) => s.normalize("NFC").replace(/\s+/g, " ").trim().slice(0, n).trim();
 const stripMarker = (s: string) => s.replace(/^\s*(?:[•\-*–]|\d+[.)])\s+/, "");
 
 /** Valid actions only (see the module comment), at most one per (type, element), one layout, at most 6. */
-export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared): { actions: BeautifyAction[] } {
+export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared): { actions: BeautifyAction[]; textCap: number } {
     const actions: BeautifyAction[] = [];
     const seen = new Set<string>();
     const rewritten = new Set<string>(); // shorten and bullets are exclusive on one element
@@ -170,7 +194,7 @@ export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared)
             case "shorten": {
                 const e = textEl(a.elementId);
                 if (!e || rewritten.has(e.id)) break;
-                const text = p.redactor.restore(a.text).trim().slice(0, BEAUTIFY_CAPS.text);
+                const text = p.redactor.restore(a.text).trim().slice(0, p.textCap);
                 if (text && text.length < e.text!.trim().length && keepsFacts(e.text!, text)) {
                     ok = { type: "shorten", elementId: e.id, text };
                     rewritten.add(e.id);
@@ -217,6 +241,7 @@ export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared)
         if (a.type === "bullets") newText.set(a.elementId, a.items.join("\n").toLowerCase());
     }
     return {
+        textCap: p.textCap,
         actions: actions.flatMap((a): BeautifyAction[] => {
             if (a.type !== "emphasize" || !newText.has(a.elementId)) return [a];
             const words = a.words.filter((w) => newText.get(a.elementId)!.includes(w.toLowerCase()));

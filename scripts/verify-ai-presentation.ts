@@ -860,11 +860,33 @@ import Groq from "groq-sdk";
         assert.deepEqual(out2.actions.map((a) => a.type), ["emphasize", "shorten"]);
         assert.deepEqual((out2.actions[0] as any).words, ["FCR 1.46"]);
         assert.ok((out2.actions[1] as any).text.length < body.length);
-        assert.deepEqual(finishBeautify({ actions: [] }, p), { actions: [] });
+        assert.deepEqual(finishBeautify({ actions: [] }, p), { actions: [], textCap: 600 });
 
-        // budget: too large is refused before a use (40 elements x 300 chars)
+        // numbered lists: bullets may drop the list numbers (1. 2. ...), not the other numbers
+        const lines = (...l: string[]) => l.join("\n");
+        const targets = lines("1. Keep mortality under 5%", "2. Achieve FCR under 1.55", "3. Ensure 100% farmer brooding training.");
+        assert.ok(keepsFacts(targets, lines("Keep mortality under 5%", "Achieve FCR under 1.55", "Ensure 100% farmer brooding training")), "list numbers are not facts");
+        assert.ok(!keepsFacts(targets, lines("Keep mortality low", "Achieve FCR under 1.55", "Ensure 100% farmer brooding training")), "5% still a fact");
+        // line labels kept, no made-up placeholders
+        const months = lines("January: Gumboro", "February: ", "March: Cold stress");
+        assert.ok(!keepsFacts(months, lines("January: Gumboro", "March: Cold stress")), "a month label dropped");
+        assert.ok(!keepsFacts(months, lines("January: Gumboro", "February: (issue)", "March: Cold stress")), "placeholder made up");
+        assert.ok(keepsFacts(months, lines("January: Gumboro", "February: none", "March: Cold stress")));
+        assert.ok(keepsFacts("Placed 4000 against a target of 4200", "Placed 4000 (target 4200)"), "a bracket with a number is not a placeholder");
+        const tp = prepareBeautify(beautifySlideSchema.parse({ type: "text", layout: "text", variants: ["text", "textCard"], elements: [{ id: "b", kind: "text", role: "body", x: 64, y: 140, w: 1152, h: 540, text: targets }] }), beautifyUser);
+        const tb = finishBeautify({ actions: [{ type: "bullets", elementId: "b", items: ["Keep mortality under 5%", "Achieve FCR under 1.55", "Ensure 100% farmer brooding training"] }, { type: "layout", variant: "textCard" }] }, tp);
+        assert.deepEqual(tb.actions.map((a) => a.type), ["bullets", "layout"], "numbered list to bullets kept");
+        const mp = prepareBeautify(beautifySlideSchema.parse({ type: "text", variants: [], elements: [{ id: "b", kind: "text", x: 0, y: 0, w: 10, h: 10, text: months }] }), beautifyUser);
+        assert.deepEqual(finishBeautify({ actions: [{ type: "bullets", elementId: "b", items: ["January: (issue)", "February: (issue)"] }] }, mp).actions, [], "the made-up month bullets of a live reply are dropped");
+
+        // budget: a slide over it with 600-char texts is tried with 300; still too large is refused before a use
+        const mid = beautifySlideSchema.parse({ type: "text", elements: Array.from({ length: 16 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 10, h: 10, text: "word ".repeat(200) })) });
+        assert.equal(mid.elements[0].text!.length, 600); // long text cut to the 600-char excerpt
+        const midP = prepareBeautify(mid, beautifyUser);
+        assert.equal(midP.textCap, 300);
+        assert.equal(midP.byId.get("e0")!.text!.length, 300, "grounding uses what the model read");
+        assert.equal(prepareBeautify(slide, beautifyUser).textCap, 600);
         const big = beautifySlideSchema.parse({ type: "text", elements: Array.from({ length: 40 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 10, h: 10, text: "word ".repeat(80) })) });
-        assert.equal(big.elements[0].text!.length, 300); // long text cut to the 300-char excerpt
         assert.throws(() => prepareBeautify(big, beautifyUser), (e: any) => e?.message === "AI_TOO_LARGE" && e.code === "BAD_REQUEST");
         assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: Array.from({ length: 41 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 1, h: 1 })) }).success);
 
