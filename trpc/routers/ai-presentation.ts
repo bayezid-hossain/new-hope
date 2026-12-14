@@ -1,9 +1,10 @@
 import { member } from "@/db/schema";
 import { callGroqJSON, type Msg } from "@/lib/ai/groq-json";
 import { generateFluxImage } from "@/lib/ai/flux";
+import { BEAUTIFY_BUDGET, BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, prepareBeautify } from "@/lib/ai/beautify";
 import { callVisionTable, checkVisionImage, visionHintSchema } from "@/lib/ai/vision-table";
 import { INFOGRAPHIC_LAYOUTS, infographicSchemaFor } from "@/lib/ai/infographic";
-import { imagePrompt, infographicSystem, systemPrompt, type Lang } from "@/lib/ai/presentation-prompts";
+import { beautifySystem, beautifyUser, imagePrompt, infographicSystem, systemPrompt, type Lang } from "@/lib/ai/presentation-prompts";
 import {
     AI_BUDGET, VOICE_BUDGET, finishDraft, finishInfographic, finishInsights, finishRewrite, finishVoice, mediaBase64,
     prepareDraft, prepareInfographic, prepareInsights, prepareRewrite, prepareVoice, voiceOutSchema,
@@ -230,6 +231,20 @@ export const aiPresentationRouter = createTRPCRouter({
                 const sys = infographicSystem(await orgNameOf(ctx), input.lang);
                 const out = await callGroqJSON(groq(), [{ role: "system", content: sys }, { role: "user", content: p.user }], infographicSchemaFor(input.layout), { maxTokens: AI_BUDGET.infographic.maxTokens });
                 return finishInfographic(out, p);
+            });
+        }),
+
+    // Beautify one slide: a few design actions (layout, emphasize, shorten, bullets, chartType, icon, card) for the app to
+    // apply. A "text" use. Invalid actions are dropped; shorten / bullets must keep the element's numbers and names.
+    // Size is checked (AI_TOO_LARGE) before a use is taken; phone numbers are masked as [P1]... and put back.
+    beautify: proProcedure
+        .input(z.object({ lang, slide: beautifySlideSchema }))
+        .mutation(({ ctx, input }) => {
+            const p = prepareBeautify(input.slide, beautifyUser);
+            return withUse(ctx, "text", async () => {
+                const msgs: Msg[] = [{ role: "system", content: beautifySystem(input.lang, BEAUTIFY_ICON_LIST) }, { role: "user", content: p.user }];
+                const out = await callGroqJSON(groq(), msgs, beautifyOutSchema, { maxTokens: BEAUTIFY_BUDGET.maxTokens });
+                return finishBeautify(out, p);
             });
         }),
 });

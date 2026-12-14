@@ -64,3 +64,33 @@ export function infographicSystem(orgName: string, lang: Lang): string {
         "Reply with JSON only, exactly in the requested shape.",
     ].join("\n");
 }
+
+// ---------- beautify ----------
+
+/** System prompt for the beautify design pass: small layout / text actions on one slide, never new facts. */
+export function beautifySystem(lang: Lang, icons: string): string {
+    return [
+        "You are a presentation designer polishing one slide of a poultry contract-farming officer's monthly review deck (16:9; rects are [x, y, w, h] on a 1280 x 720 canvas unless size says otherwise).",
+        "Good slides: one clear message; short text (a paragraph over about 35 words is too long: shorten it, or make 3-5 bullets when it lists several facts or steps); the key figure or word stands out; trends over months as a line chart, comparisons between items as a bar chart; related text grouped on a card; an icon only next to a short text block (one or two lines) where it helps the eye.",
+        "Never change, round, add or drop a number, a name (farm, person, company, place), a unit (Pcs, Ton, BDT, %, kg) or a term like DOC, FCR, CP, ACI. Copy them exactly. Keep tokens like [P1] exactly (they stand for phone numbers).",
+        "Keep each text in its own language; do not translate." + (lang === "bn" ? " The officer works in Bangla (বাংলা)." : ""),
+        "Leave locked elements, images, tables and the logo alone (only text and chart elements take actions; a layout applies to the whole slide).",
+        "Return at most 6 actions, the most useful first; fewer when the slide is already good, and none ([]) when nothing helps.",
+        `Icons: ${icons}.`,
+        "Reply with JSON only, exactly in the requested shape.",
+    ].join("\n");
+}
+
+export const beautifyUser = (slide: unknown) =>
+    [
+        'Shape: {"actions":[ ... ]} where each action is one of:',
+        '{"type":"layout","variant":<one of the slide\'s "variants", not the current "layout">}',
+        '{"type":"emphasize","elementId":string,"words":[1-3 words or short phrases copied exactly from that text, e.g. the key number]}',
+        '{"type":"shorten","elementId":string,"text":<the same message, shorter, every number and name kept>}',
+        '{"type":"bullets","elementId":string,"items":[2-6 short bullets without bullet marks, every number and name of the text kept]}',
+        '{"type":"chartType","elementId":string,"chartType":"bar"|"line"}',
+        '{"type":"icon","elementId":string,"icon":<one icon name from the list>}',
+        '{"type":"card","elementId":string}',
+        "Use shorten or bullets on an element, not both.",
+        `Slide: ${JSON.stringify(slide)}`,
+    ].join("\n");

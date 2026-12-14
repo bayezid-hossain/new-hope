@@ -14,6 +14,9 @@ import {
 import { VOICE_CAPS, WHISPER_MODELS, checkAudio, resolveLang, sniffAudio, transcribeAudio } from "../lib/ai/voice";
 import { INFOGRAPHIC_ICONS, LAYOUT_SCHEMAS, clipText, infographicSchema, infographicSchemaFor, infographicUser, normalizeIcon } from "../lib/ai/infographic";
 import { infographicSystem } from "../lib/ai/presentation-prompts";
+import { beautifySystem, beautifyUser } from "../lib/ai/presentation-prompts";
+import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, keepsFacts, namesIn, prepareBeautify } from "../lib/ai/beautify";
+import Groq from "groq-sdk";
 
 (async () => {
     // groq-json: falls back to the next model on error, retries once on invalid JSON
@@ -793,6 +796,98 @@ import { infographicSystem } from "../lib/ai/presentation-prompts";
             assert.doesNotMatch(out.rows[1][0], /\[P/);
             const pb = prepareVoice("bullets", "x 01712345678", undefined);
             assert.doesNotMatch((finishVoice({ bullets: ["z".repeat(157) + " [P1]"] }, pb) as { text: string }).text, /\[P/);
+        }
+    }
+    // ---------- beautify ----------
+    {
+        const slide = beautifySlideSchema.parse({
+            type: "text", layout: "textOnly", variants: ["textOnly", "textImage", "twoColumn"],
+            elements: [
+                { id: "t1", kind: "text", role: "title", x: 40.4, y: 30, w: 1200, h: 80, text: "November Review" },
+                { id: "b1", kind: "text", role: "body", x: 40, y: 140, w: 1200, h: 400, text: "This month we placed 49,540 DOC at 12 farms in Bhaluka, against a target of 40000. Mortality was 3.2% and FCR 1.46. Karim's farm in Trishal had the best FCR. Call 01712345678 for the schedule." },
+                { id: "c1", kind: "chart", x: 40, y: 560, w: 600, h: 140, chartType: "bar", series: 1, categories: 12 },
+                { id: "lk", kind: "text", x: 700, y: 560, w: 200, h: 60, text: "Locked note", locked: true },
+                { id: "lg", kind: "image", role: "logo", x: 1180, y: 20, w: 80, h: 40 },
+            ],
+        });
+        assert.equal(slide.elements[0].x, 40); // rects rounded
+        const p = prepareBeautify(slide, beautifyUser);
+        assert.match(p.user, /\[P1\]/);                 // phone masked in the prompt
+        assert.doesNotMatch(p.user, /01712345678/);
+        assert.match(beautifySystem("bn", BEAUTIFY_ICON_LIST), /thermometer/);
+
+        // names and facts
+        assert.deepEqual(namesIn("Placed 49,540 DOC in Bhaluka. Karim did well."), ["DOC", "Bhaluka"]);
+        assert.ok(keepsFacts("DOC 49,540 vs 40000 at Bhaluka", "49540 DOC in Bhaluka vs 40,000"));
+        assert.ok(!keepsFacts("DOC 49,540 vs 40000 at Bhaluka", "49540 DOC in Bhaluka"));              // a number dropped
+        assert.ok(!keepsFacts("DOC 49,540 at Bhaluka", "DOC 49,540 (124%) at Bhaluka"));              // a number added
+        assert.ok(!keepsFacts("DOC 49,540 at Bhaluka", "DOC 49,540 at the farm"));                    // a name dropped
+        assert.ok(!keepsFacts("FCR 1.46", "FCR 1.5"));                                                 // rounded
+
+        const body = slide.elements[1].text!;
+        const raw = [
+            { type: "layout", variant: "twoColumn" },
+            { type: "layout", variant: "textImage" },                                     // second layout: dropped
+            { type: "emphasize", elementId: "b1", words: ["49,540 DOC", "not there", "FCR 1.46"] },
+            { type: "shorten", elementId: "b1", text: "Placed 49,540 DOC at 12 farms in Bhaluka (target 40000)." }, // drops numbers
+            { type: "bullets", elementId: "b1", items: ["• 49,540 DOC at 12 farms in Bhaluka; target 40000", "Mortality 3.2%, FCR 1.46", "Best FCR: Karim's farm, Trishal", "Schedule: [P1]"] },
+            { type: "shorten", elementId: "b1", text: "x" },                                // shorten after bullets on b1: dropped
+            { type: "chartType", elementId: "c1", chartType: "line" },
+            { type: "chartType", elementId: "b1", chartType: "line" },                     // not a chart
+            { type: "icon", elementId: "t1", icon: "vaccine" },                            // alias -> syringe
+            { type: "card", elementId: "lk" },                                              // locked
+            { type: "card", elementId: "lg" },                                              // image / logo
+            { type: "card", elementId: "zz" },                                              // unknown element
+            { type: "explode", elementId: "b1" },                                           // unknown type
+            "garbage",
+            { type: "card", elementId: "b1" },
+            { type: "card", elementId: "t1" },                                              // 7th valid: over the cap
+        ];
+        const out = finishBeautify(beautifyOutSchema.parse({ actions: raw }), p);
+        assert.deepEqual(out.actions.map((a) => a.type), ["layout", "emphasize", "bullets", "chartType", "icon", "card"]);
+        assert.deepEqual(out.actions[1], { type: "emphasize", elementId: "b1", words: ["49,540 DOC", "FCR 1.46"] });
+        assert.deepEqual((out.actions[2] as any).items[0], "49,540 DOC at 12 farms in Bhaluka; target 40000"); // marker stripped
+        assert.equal((out.actions[2] as any).items[3], "Schedule: 01712345678");                               // phone restored
+        assert.deepEqual(out.actions[4], { type: "icon", elementId: "t1", icon: "syringe" });
+        // a grounded shorten is kept; the current layout and the current chart type are dropped
+        const out2 = finishBeautify({ actions: [
+            { type: "layout", variant: "textOnly" },
+            { type: "emphasize", elementId: "b1", words: ["the schedule", "FCR 1.46"] }, // "the schedule" is not in the shortened text
+            { type: "chartType", elementId: "c1", chartType: "bar" },
+            { type: "chartType", elementId: "c1", chartType: "pie" },
+            { type: "shorten", elementId: "b1", text: "49,540 DOC at 12 Bhaluka farms (target 40000); mortality 3.2%, FCR 1.46; best: Karim, Trishal. Call [P1]." },
+        ] }, p);
+        assert.deepEqual(out2.actions.map((a) => a.type), ["emphasize", "shorten"]);
+        assert.deepEqual((out2.actions[0] as any).words, ["FCR 1.46"]);
+        assert.ok((out2.actions[1] as any).text.length < body.length);
+        assert.deepEqual(finishBeautify({ actions: [] }, p), { actions: [] });
+
+        // budget: too large is refused before a use (40 elements x 300 chars)
+        const big = beautifySlideSchema.parse({ type: "text", elements: Array.from({ length: 40 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 10, h: 10, text: "word ".repeat(80) })) });
+        assert.equal(big.elements[0].text!.length, 300); // long text cut to the 300-char excerpt
+        assert.throws(() => prepareBeautify(big, beautifyUser), (e: any) => e?.message === "AI_TOO_LARGE" && e.code === "BAD_REQUEST");
+        assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: Array.from({ length: 41 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 1, h: 1 })) }).success);
+
+        // live smoke (no DB): npx tsx scripts/verify-ai-presentation.ts --live
+        if (process.argv.includes("--live")) {
+            require("dotenv/config");
+            const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+            const chartSlide = beautifySlideSchema.parse({
+                type: "chart", layout: "chartFull", variants: ["chartFull", "chartNotes"],
+                elements: [
+                    { id: "t", kind: "text", role: "title", x: 48, y: 32, w: 1184, h: 72, text: "Monthly Feed Sale (Ton)" },
+                    { id: "c", kind: "chart", x: 48, y: 120, w: 1184, h: 480, chartType: "bar", series: 1, categories: 12 },
+                    { id: "n", kind: "text", role: "body", x: 48, y: 616, w: 1184, h: 72, text: "Feed sale rose from 120 Ton in January to 397 Ton in November, the best month of the year." },
+                ],
+            });
+            for (const [name, s] of [["text slide", slide], ["chart slide", chartSlide]] as const) {
+                const pp = prepareBeautify(s, beautifyUser);
+                const t0 = Date.now();
+                const reply = await callGroqJSON(groq, [{ role: "system", content: beautifySystem("en", BEAUTIFY_ICON_LIST) }, { role: "user", content: pp.user }], beautifyOutSchema, { maxTokens: 1500 });
+                const done = finishBeautify(reply, pp);
+                console.log(`live beautify (${name}, ${Date.now() - t0} ms): model ${reply.actions.length} actions, kept ${done.actions.length}`);
+                console.log(JSON.stringify(done.actions, null, 1));
+            }
         }
     }
     console.log("ai presentation helpers: all assertions passed");
