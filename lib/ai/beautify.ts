@@ -12,9 +12,22 @@ import { createRedactor, type Redactor } from "./redact";
  * wrong kind or locked, a layout the slide does not list, words not in the text, a chart type other than bar / line or the
  * current one, and `shorten` / `bullets` whose numbers or names differ from the element's text (no number added, none
  * dropped, no ALL-CAPS name or mid-sentence capitalised name dropped). Icons are mapped onto INFOGRAPHIC_ICONS.
+ *
+ * List slides (the app sends `list`: the slide's 3-8 list items, numbering stripped): the model also returns a
+ * `redesign` the app turns into an infographic (numbered icon cards, steps, timeline): per item an icon, a short heading
+ * from the item's own words and the item with obvious typos / spacing fixed. Each field is checked (see finishRedesign);
+ * a field that fails is sent back empty and the app uses its own (the item's first words, the item as written).
+ *
+ * Paragraph slides (the app sends `sentences`: the paragraph's sentences that could be a key point): the model also
+ * returns `keySentence`, the ONE most important sentence copied verbatim. It is sent back only when it is one of the
+ * sentences (spacing, capitals and the final stop aside; see finishKeySentence), as the app's own copy; the app shows it
+ * as a large quote and checks it again.
  */
 
-export const BEAUTIFY_CAPS = { elements: 40, variants: 12, text: 300, actions: 6, words: 3, wordChars: 40, bullets: 6, bulletChars: 160 };
+export const BEAUTIFY_CAPS = { elements: 40, variants: 12, text: 600, textFallback: 300, actions: 6, words: 3, wordChars: 40, bullets: 8, bulletChars: 160, listItems: 8, listItemChars: 300, heading: 40, sentences: 12, sentenceChars: 240 };
+/** The layouts the app can build a list slide in (lib/presentation/beautify-redesign.ts). */
+export const REDESIGN_LAYOUTS = ["grid", "cards", "list", "steps", "timeline"] as const;
+export type RedesignLayout = (typeof REDESIGN_LAYOUTS)[number];
 /** ~0.4 prompt tokens per char of JSON; 8,000 chars of slide + instructions stay well under Groq's 8,000 TPM with 1,500 out. */
 export const BEAUTIFY_BUDGET = { maxTokens: 1500, promptChars: 8000 };
 
@@ -24,7 +37,7 @@ const BEAUTIFY_CHART_TYPES = ["bar", "line"] as const;
 
 const num = z.number().finite().transform((v) => Math.round(v));
 const shortStr = (n: number) => z.string().max(n);
-/** Longer text is cut to 300 chars (the model sees a 300-char excerpt; grounding uses the same excerpt). */
+/** Longer text is cut to 600 chars (the model sees that excerpt, or 300 chars when the slide is over budget; grounding uses the same excerpt). */
 const excerpt = z.string().max(5000).transform((s) => s.slice(0, BEAUTIFY_CAPS.text));
 
 export const beautifyElementSchema = z.object({
@@ -48,6 +61,10 @@ export const beautifySlideSchema = z.object({
     width: z.number().finite().optional(),    // slide size in the app's units (default 1280 x 720)
     height: z.number().finite().optional(),
     elements: z.array(beautifyElementSchema).max(BEAUTIFY_CAPS.elements),
+    /** A list slide's items (the app found them; numbering stripped). Asks for a `redesign`. */
+    list: z.array(z.string().max(2000).transform((s) => s.slice(0, BEAUTIFY_CAPS.listItemChars))).max(BEAUTIFY_CAPS.listItems).optional(),
+    /** A paragraph slide's sentences (the ones that could be its key point). Asks for a `keySentence`. */
+    sentences: z.array(z.string().max(2000).transform((s) => s.slice(0, BEAUTIFY_CAPS.sentenceChars))).max(BEAUTIFY_CAPS.sentences).optional(),
 });
 export type BeautifySlide = z.infer<typeof beautifySlideSchema>;
 export type BeautifyElement = z.infer<typeof beautifyElementSchema>;
@@ -74,8 +91,11 @@ export type BeautifyAction =
     | { type: "icon"; elementId: string; icon: InfographicIcon }
     | { type: "card"; elementId: string };
 
-/** The model's reply: any list; each item is checked on its own. */
-export const beautifyOutSchema = z.object({ actions: z.array(z.unknown()).default([]) });
+export type RedesignItem = { icon: InfographicIcon; heading: string; text: string };
+export type Redesign = { layout?: RedesignLayout; items: RedesignItem[] };
+
+/** The model's reply: any list; each item is checked on its own. `redesign` only for a slide sent with `list`. */
+export const beautifyOutSchema = z.object({ actions: z.array(z.unknown()).default([]), redesign: z.unknown().optional(), keySentence: z.unknown().optional() });
 
 // ---------- grounding ----------
 
@@ -95,49 +115,138 @@ export function namesIn(s: string): string[] {
     return [...out];
 }
 
+/** List numbering at the start of a line ("1. ", "2) ") is layout, not a fact: bullets may drop it. */
+export const stripListNumbers = (s: string) => s.replace(/^(\s*)\d{1,2}[.)](?=\s)/gm, "$1");
+/** "January:" / "Problem:" at the start of a line: labels a rewrite must keep. */
+export const labelsIn = (s: string) => [...s.matchAll(/^\s*(?:[•\-*]\s*)?(?:\d{1,2}[.)]\s*)?([^\n:]{2,30}):/gm)].map((m) => m[1].trim().toLowerCase());
+/** A bracketed placeholder the model made up ("(issue)", "[farm name]"): no digit, and a word the source does not have. */
+export function madeUpPlaceholder(src: string, out: string): boolean {
+    const lower = src.toLowerCase();
+    return [...out.matchAll(/[([]([^)\]]{1,30})[)\]]/g)].some((m) => !/\d/.test(m[1]) && !src.includes(m[0]) && m[1].split(/\s+/).some((w) => w && !lower.includes(w.toLowerCase())));
+}
+
 /**
  * True when `out` keeps exactly the numbers of `src` (every number of `out` is one of `src`, written with the same value,
- * and every number of `src` is still in `out`) and every name of `src` (see namesIn) is still in `out`.
+ * and every number of `src` is still in `out`; list numbering "1." is not counted), every name of `src` (see namesIn)
+ * and every line label ("January:") of `src`, and adds no bracketed placeholder ("(issue)").
  */
-export function keepsFacts(src: string, out: string): boolean {
+export function keepsFacts(src: string, out: string, opts: { anyCase?: boolean } = {}): boolean {
+    if (madeUpPlaceholder(src, out)) return false;
+    const lowerOut = out.toLowerCase();
+    if (!labelsIn(src).every((l) => lowerOut.includes(l))) return false;
+    src = stripListNumbers(src);
+    out = stripListNumbers(out);
     const a = numberSet(src);
     const b = numberSet(out);
     if ([...b].some((v) => !a.has(v)) || [...a].some((v) => !b.has(v))) return false;
-    return namesIn(src).every((n) => out.includes(n));
+    // anyCase: a copy-edit may fix capitals ("Every Month Target" -> "every month target")
+    return namesIn(src).every((n) => (opts.anyCase ? lowerOut.includes(n.toLowerCase()) : out.includes(n)));
+}
+
+const stems = (s: string) => (s.toLowerCase().match(/[\p{L}\p{M}]{3,}/gu) ?? []).map((w) => w.slice(0, 4));
+/** A copy-edit, not a rewrite: about the same length, and at least half of the source's words (first 4 letters) kept. */
+export function lightEdit(src: string, out: string): boolean {
+    if (out.length > src.length * 1.25 + 10 || out.length < src.length * 0.6) return false;
+    const a = stems(src), b = new Set(stems(out));
+    return !a.length || a.filter((w) => b.has(w)).length >= a.length * 0.5;
+}
+/** A heading of 1-6 words from the item: no number the item does not have, no brackets, half of its words in the item. */
+export function headingFrom(src: string, h: string): boolean {
+    const words = h.split(/\s+/).filter(Boolean);
+    if (!words.length || words.length > 6 || /[[\]()]/.test(h)) return false;
+    const nums = numberSet(src);
+    if ([...numberSet(h)].some((v) => !nums.has(v))) return false;
+    const a = new Set(stems(src)), b = stems(h);
+    return !b.length || b.filter((w) => a.has(w)).length >= b.length * 0.5;
 }
 
 // ---------- prepare / finish ----------
 
-export type BeautifyPrepared = { slide: BeautifySlide; byId: Map<string, BeautifyElement>; user: string; redactor: Redactor };
+export type BeautifyPrepared = { slide: BeautifySlide; byId: Map<string, BeautifyElement>; user: string; redactor: Redactor; textCap: number; list?: string[]; sentences?: string[] };
 
 const tooLarge = () => new TRPCError({ code: "BAD_REQUEST", message: "AI_TOO_LARGE" });
 
-/** Masks phone numbers in the element texts, checks the budget (AI_TOO_LARGE before a use is taken), builds the prompt. */
+/**
+ * Masks phone numbers in the element texts, checks the budget (AI_TOO_LARGE before a use is taken), builds the prompt.
+ * Texts go in up to 600 characters; a slide over the budget is tried again with 300. `textCap` (returned to the app with
+ * the actions) says which: the app only lets the model rewrite texts it read in full.
+ */
 export function prepareBeautify(slide: BeautifySlide, user: (s: unknown) => string): BeautifyPrepared {
-    const redactor = createRedactor();
-    const compact = {
-        type: slide.type,
-        ...(slide.layout && { layout: slide.layout }),
-        variants: slide.variants,
-        size: [slide.width ?? 1280, slide.height ?? 720],
-        elements: slide.elements.map((e) => {
-            const { id, kind, x, y, w, h, ...rest } = e;
-            return {
-                id, kind, rect: [x, y, w, h],
-                ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== false)),
-                ...(e.text !== undefined && { text: redactor.text(e.text) }),
-            };
-        }),
-    };
-    if (JSON.stringify(compact).length > BEAUTIFY_BUDGET.promptChars) throw tooLarge();
-    return { slide, byId: new Map(slide.elements.map((e) => [e.id, e])), user: user(compact), redactor };
+    const tries: [number, boolean][] = [[BEAUTIFY_CAPS.text, true], [BEAUTIFY_CAPS.textFallback, true], [BEAUTIFY_CAPS.textFallback, false]];
+    for (const [cap, withSentences] of tries) {
+        if (!withSentences && !slide.sentences?.length) continue;
+        const redactor = createRedactor();
+        const base: BeautifySlide = withSentences ? slide : { ...slide, sentences: undefined };
+        const cut: BeautifySlide = { ...base, elements: base.elements.map((e) => (e.text !== undefined ? { ...e, text: e.text.slice(0, cap) } : e)) };
+        const compact = {
+            type: cut.type,
+            ...(cut.layout && { layout: cut.layout }),
+            variants: cut.variants,
+            size: [cut.width ?? 1280, cut.height ?? 720],
+            elements: cut.elements.map((e) => {
+                const { id, kind, x, y, w, h, ...rest } = e;
+                return {
+                    id, kind, rect: [x, y, w, h],
+                    ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== false)),
+                    ...(e.text !== undefined && { text: redactor.text(e.text) }),
+                };
+            }),
+            ...(cut.list?.length && { list: cut.list.map((t) => redactor.text(t)) }),
+            ...(cut.sentences?.length && { sentences: cut.sentences.map((t) => redactor.text(t)) }),
+        };
+        if (JSON.stringify(compact).length > BEAUTIFY_BUDGET.promptChars) continue;
+        return {
+            slide: cut, byId: new Map(cut.elements.map((e) => [e.id, e])), user: user(compact), redactor, textCap: cap,
+            ...(cut.list?.length && { list: cut.list }), ...(cut.sentences?.length && { sentences: cut.sentences }),
+        };
+    }
+    throw tooLarge();
 }
 
 const clean = (s: string, n: number) => s.normalize("NFC").replace(/\s+/g, " ").trim().slice(0, n).trim();
 const stripMarker = (s: string) => s.replace(/^\s*(?:[•\-*–]|\d+[.)])\s+/, "");
 
-/** Valid actions only (see the module comment), at most one per (type, element), one layout, at most 6. */
-export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared): { actions: BeautifyAction[] } {
+/**
+ * The model's redesign of a list slide, checked item by item (same order as `p.list`): the icon mapped onto the list;
+ * the heading kept when it comes from the item's words (headingFrom); the text kept when it keeps the item's numbers and
+ * names (capitals may change) and is a light edit of it. A field that fails is "": the app uses its own. Undefined when
+ * the slide was sent without a list or the model gave no items.
+ */
+export function finishRedesign(raw: unknown, p: BeautifyPrepared): Redesign | undefined {
+    if (!p.list?.length) return undefined;
+    const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const list = Array.isArray(r.items) ? r.items : [];
+    if (!list.length) return undefined;
+    const items = p.list.map((src, i): RedesignItem => {
+        const a = (list[i] && typeof list[i] === "object" ? list[i] : {}) as Record<string, unknown>;
+        const str = (v: unknown, n: number) => (typeof v === "string" ? clean(stripMarker(p.redactor.restore(v)), n) : "");
+        const heading = str(a.heading, BEAUTIFY_CAPS.heading).replace(/[\s.,;:!?।]+$/, "");
+        const text = str(a.text, BEAUTIFY_CAPS.listItemChars);
+        return {
+            icon: normalizeIcon(a.icon),
+            heading: heading && headingFrom(src, heading) ? heading : "",
+            text: text && keepsFacts(src, text, { anyCase: true }) && lightEdit(src, text) ? text : "",
+        };
+    });
+    const layout = REDESIGN_LAYOUTS.find((l) => l === r.layout);
+    return { ...(layout && { layout }), items };
+}
+
+const bareSentence = (s: string) => s.normalize("NFC").replace(/\s+/g, " ").trim().replace(/^["“'‘]+|["”'’]+$/g, "").replace(/[.!?।]+$/, "").trim().toLowerCase();
+
+/**
+ * The model's key sentence of a paragraph slide: kept only when it is verbatim one of `p.sentences` (after restoring
+ * masked phone numbers; spacing, capitals, quotes and the final stop aside), and then returned as the app's own copy of
+ * that sentence. Undefined for a slide sent without sentences, or a sentence the model changed or made up.
+ */
+export function finishKeySentence(raw: unknown, p: BeautifyPrepared): string | undefined {
+    if (!p.sentences?.length || typeof raw !== "string" || !raw.trim()) return undefined;
+    const want = bareSentence(p.redactor.restore(raw));
+    return want ? p.sentences.find((s) => bareSentence(s) === want) : undefined;
+}
+
+/** Valid actions only (see the module comment), at most one per (type, element), one layout, at most 6; a list slide's redesign; a paragraph slide's key sentence. */
+export function finishBeautify(out: { actions: unknown[]; redesign?: unknown; keySentence?: unknown }, p: BeautifyPrepared): { actions: BeautifyAction[]; textCap: number; redesign?: Redesign; keySentence?: string } {
     const actions: BeautifyAction[] = [];
     const seen = new Set<string>();
     const rewritten = new Set<string>(); // shorten and bullets are exclusive on one element
@@ -170,7 +279,7 @@ export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared)
             case "shorten": {
                 const e = textEl(a.elementId);
                 if (!e || rewritten.has(e.id)) break;
-                const text = p.redactor.restore(a.text).trim().slice(0, BEAUTIFY_CAPS.text);
+                const text = p.redactor.restore(a.text).trim().slice(0, p.textCap);
                 if (text && text.length < e.text!.trim().length && keepsFacts(e.text!, text)) {
                     ok = { type: "shorten", elementId: e.id, text };
                     rewritten.add(e.id);
@@ -216,7 +325,16 @@ export function finishBeautify(out: { actions: unknown[] }, p: BeautifyPrepared)
         if (a.type === "shorten") newText.set(a.elementId, a.text.toLowerCase());
         if (a.type === "bullets") newText.set(a.elementId, a.items.join("\n").toLowerCase());
     }
+    // the redesign as the model sometimes sends it: one of the actions ({"type":"redesign",...})
+    const asAction = out.actions.find((a) => !!a && typeof a === "object" && (a as { type?: unknown }).type === "redesign");
+    const redesign = finishRedesign(out.redesign ?? asAction, p);
+    // also as the model may send it: an action {"type":"keySentence","text"|"sentence"|"keySentence": ...}
+    const keyAction = out.actions.find((a) => !!a && typeof a === "object" && /^key_?sentence$/i.test(String((a as { type?: unknown }).type))) as Record<string, unknown> | undefined;
+    const keySentence = finishKeySentence(out.keySentence ?? keyAction?.keySentence ?? keyAction?.sentence ?? keyAction?.text, p);
     return {
+        textCap: p.textCap,
+        ...(redesign && { redesign }),
+        ...(keySentence && { keySentence }),
         actions: actions.flatMap((a): BeautifyAction[] => {
             if (a.type !== "emphasize" || !newText.has(a.elementId)) return [a];
             const words = a.words.filter((w) => newText.get(a.elementId)!.includes(w.toLowerCase()));
