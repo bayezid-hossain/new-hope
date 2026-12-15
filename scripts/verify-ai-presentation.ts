@@ -15,7 +15,7 @@ import { VOICE_CAPS, WHISPER_MODELS, checkAudio, resolveLang, sniffAudio, transc
 import { INFOGRAPHIC_ICONS, LAYOUT_SCHEMAS, clipText, infographicSchema, infographicSchemaFor, infographicUser, normalizeIcon } from "../lib/ai/infographic";
 import { infographicSystem } from "../lib/ai/presentation-prompts";
 import { beautifySystem, beautifyUser } from "../lib/ai/presentation-prompts";
-import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, keepsFacts, namesIn, prepareBeautify } from "../lib/ai/beautify";
+import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, finishRedesign, headingFrom, keepsFacts, lightEdit, namesIn, prepareBeautify } from "../lib/ai/beautify";
 import Groq from "groq-sdk";
 
 (async () => {
@@ -890,7 +890,76 @@ import Groq from "groq-sdk";
         assert.throws(() => prepareBeautify(big, beautifyUser), (e: any) => e?.message === "AI_TOO_LARGE" && e.code === "BAD_REQUEST");
         assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: Array.from({ length: 41 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 1, h: 1 })) }).success);
 
-        // live smoke (no DB): npx tsx scripts/verify-ai-presentation.ts --live
+        // list slides: a redesign (icon, heading from the item, light copy-edit) checked item by item
+        const goals = [
+            "Search and develop new farmers to expand the business.", "Motivate farmers to do business with us.",
+            "Ensure proper biosecurity in every farms.", "Visit every farm regularly and collect data.",
+            "Increase feed sale by 20% from last year.", "Reduce mortality under 5%.", "Full fill my Every Month Target. Call 01712345678",
+        ];
+        const listSlide = beautifySlideSchema.parse({
+            type: "custom", layout: "imported", variants: [],
+            elements: [{ id: "t", kind: "text", x: 80, y: 30, w: 900, h: 70, text: "Continue……" }, ...goals.map((g, i) => ({ id: `g${i}`, kind: "text", x: 228, y: 138 + i * 80, w: 830, h: 50, text: `${i + 1}.${g}` }))],
+            list: goals,
+        });
+        const lp = prepareBeautify(listSlide, beautifyUser);
+        assert.deepEqual(lp.list, goals);
+        assert.match(lp.user, /"list":\["Search and develop/);
+        assert.match(lp.user, /"redesign"/, "the prompt asks for a redesign");
+        assert.doesNotMatch(lp.user, /01712345678/, "phone masked in the list too");
+        assert.doesNotMatch(prepareBeautify(slide, beautifyUser).user, /"redesign"/, "no list: no redesign asked");
+        assert.match(beautifySystem("en", BEAUTIFY_ICON_LIST), /redesign/);
+        assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: [], list: Array.from({ length: 9 }, () => "x") }).success, "at most 8 items");
+        // a fake model reply (JSON as Groq returns it)
+        const modelReply = beautifyOutSchema.parse(JSON.parse(JSON.stringify({
+            actions: [],
+            redesign: {
+                layout: "grid",
+                items: [
+                    { icon: "users", heading: "Develop new farmers", text: "Search and develop new farmers to expand the business." },
+                    { icon: "people", heading: "Motivate farmers", text: "2. Motivate farmers to do business with us." },      // alias icon, list number
+                    { icon: "shield-check", heading: "Farm biosecurity", text: "Ensure proper biosecurity on every farm." },
+                    { icon: "truck", heading: "Excellent profit growth", text: "Visit every farm regularly and collect data." }, // heading not from the item
+                    { icon: "trending-up", heading: "Grow feed sale", text: "Increase feed sale by 25% from last year." },   // number changed
+                    { icon: "alert-triangle", heading: "Low mortality", text: "Keep mortality really low, under 5%, in every shed of every farm this year." }, // a rewrite
+                    { icon: "check-circle", heading: "Monthly target", text: "Fulfil my every month target. Call [P1]" },
+                ],
+            },
+        })));
+        const lr = finishBeautify(modelReply, lp);
+        assert.deepEqual(lr.actions, []);
+        assert.equal(lr.redesign!.layout, "grid");
+        const its = lr.redesign!.items;
+        assert.equal(its.length, 7);
+        assert.equal(its[0].heading, "Develop new farmers");
+        assert.equal(its[1].text, "Motivate farmers to do business with us.", "list number stripped");
+        assert.ok(INFOGRAPHIC_ICONS.includes(its[1].icon as any), "icon mapped onto the list");
+        assert.equal(its[2].text, "Ensure proper biosecurity on every farm.", "typo fix kept");
+        assert.equal(its[3].heading, "", "a heading not from the item is refused");
+        assert.equal(its[4].text, "", "a changed number is refused");
+        assert.equal(its[4].heading, "Grow feed sale");
+        assert.equal(its[5].text, "", "a rewrite is refused");
+        assert.equal(its[6].text, "Fulfil my every month target. Call 01712345678", "capitals fixed, phone restored");
+        // fewer items, garbage, no list
+        assert.deepEqual(finishBeautify(beautifyOutSchema.parse({ actions: [], redesign: { items: [{ heading: "Search farmers", text: 5 }] } }), lp).redesign!.items.slice(0, 2).map((i) => [i.heading, i.text]), [["Search farmers", ""], ["", ""]]);
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], redesign: "nope" }), lp).redesign, undefined);
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [] }), lp).redesign, undefined, "an old-style reply: no redesign");
+        // sent as an action instead (a live reply did): taken all the same, not counted as an action
+        const asAction = finishBeautify(beautifyOutSchema.parse({ actions: [{ type: "redesign", layout: "steps", items: [{ icon: "users", heading: "New farmers", text: goals[0] }] }] }), lp);
+        assert.deepEqual(asAction.actions, []);
+        assert.equal(asAction.redesign!.layout, "steps");
+        assert.equal(asAction.redesign!.items[0].heading, "New farmers");
+        assert.equal(finishRedesign({ items: [{ heading: "x" }] }, p), undefined, "a slide without a list gets none");
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], redesign: { layout: "spiral", items: [{}] } }), lp).redesign!.layout, undefined);
+        // the checks
+        assert.ok(keepsFacts("Full fill my Every Month Target.", "Fulfil my every month target.", { anyCase: true }));
+        assert.ok(!keepsFacts("Full fill my Every Month Target.", "Fulfil my every month target."), "names keep their capitals by default");
+        assert.ok(lightEdit("Ensure proper biosecurity in every farms.", "Ensure proper biosecurity on every farm."));
+        assert.ok(!lightEdit("Reduce mortality under 5%.", "Bring the death rate of birds down below 5% across all farms."));
+        assert.ok(headingFrom("Increase feed sale by 20% from last year.", "Feed sale +20%"));
+        assert.ok(!headingFrom("Increase feed sale by 20% from last year.", "Feed sale 25%"));
+        assert.ok(!headingFrom("Visit every farm regularly.", "Excellent profit growth"));
+
+        // live smoke (no DB): npx tsx scripts/verify-ai-presentation.ts --live [--list]
         if (process.argv.includes("--live")) {
             require("dotenv/config");
             const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
@@ -902,13 +971,16 @@ import Groq from "groq-sdk";
                     { id: "n", kind: "text", role: "body", x: 48, y: 616, w: 1184, h: 72, text: "Feed sale rose from 120 Ton in January to 397 Ton in November, the best month of the year." },
                 ],
             });
-            for (const [name, s] of [["text slide", slide], ["chart slide", chartSlide]] as const) {
+            // --list: only the list slide (one call)
+            const live = ([["text slide", slide], ["chart slide", chartSlide], ["list slide", listSlide]] as const).filter(([n]) => !process.argv.includes("--list") || n === "list slide");
+            for (const [name, s] of live) {
                 const pp = prepareBeautify(s, beautifyUser);
                 const t0 = Date.now();
                 const reply = await callGroqJSON(groq, [{ role: "system", content: beautifySystem("en", BEAUTIFY_ICON_LIST) }, { role: "user", content: pp.user }], beautifyOutSchema, { maxTokens: 1500 });
                 const done = finishBeautify(reply, pp);
                 console.log(`live beautify (${name}, ${Date.now() - t0} ms): model ${reply.actions.length} actions, kept ${done.actions.length}`);
                 console.log(JSON.stringify(done.actions, null, 1));
+                if (done.redesign) console.log(JSON.stringify(done.redesign, null, 1));
             }
         }
     }

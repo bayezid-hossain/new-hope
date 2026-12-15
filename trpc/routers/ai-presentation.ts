@@ -235,7 +235,8 @@ export const aiPresentationRouter = createTRPCRouter({
         }),
 
     // Beautify one slide: a few design actions (layout, emphasize, shorten, bullets, chartType, icon, card) for the app to
-    // apply. A "text" use. Invalid actions are dropped; shorten / bullets must keep the element's numbers and names.
+    // apply, and for a list slide (input `list`) a `redesign` (per item: icon, short heading, lightly copy-edited text).
+    // A "text" use. Invalid actions are dropped; shorten / bullets / redesign texts must keep the numbers and names.
     // Size is checked (AI_TOO_LARGE) before a use is taken; phone numbers are masked as [P1]... and put back.
     beautify: proProcedure
         .input(z.object({ lang, slide: beautifySlideSchema }))
