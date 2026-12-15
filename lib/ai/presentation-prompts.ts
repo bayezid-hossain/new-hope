@@ -79,6 +79,7 @@ export function beautifySystem(lang: Lang, icons: string): string {
         "Leave locked elements, images, tables and the logo alone (only text and chart elements take actions; a layout applies to the whole slide).",
         "Return at most 6 actions, the most useful first; fewer when the slide is already good, and none ([]) when nothing helps.",
         "When the slide has a \"list\" (its list items), the app rebuilds it as an infographic of numbered cards: return \"redesign\" with one entry per list item, in the same order. Heading: 2-4 words taken from that item (e.g. \"Motivate farmers\"). Text: the item itself with only obvious spelling, spacing and punctuation fixed (\"Full fill\" -> \"Fulfil\", \"every farms\" -> \"every farm\", \"target .\" -> \"target.\"); same words and meaning, every number and name kept, nothing added; no list number. Icon: the one that matches the item. Layout: \"grid\" (icon cards) for goals, tasks or points; \"steps\" for an ordered process of up to 5 items; \"timeline\" for dated or monthly items (up to 6). Actions may then be [].",
+        "When the slide has \"sentences\" (a paragraph slide), the app can show one of them as a large quote: return \"keySentence\" with the ONE most important sentence (the main message, a target or a key number), copied exactly, character for character, from \"sentences\". Never shorten, merge, reword or translate it.",
         `Icons: ${icons}.`,
         "Reply with JSON only, exactly in the requested shape.",
     ].join("\n");
@@ -88,7 +89,9 @@ export const beautifyUser = (slide: unknown) =>
     [
         (slide as { list?: unknown[] } | null)?.list?.length
             ? 'Shape: {"actions":[ ... ],"redesign":{ ... }} ("redesign" is a top-level key next to "actions", not an action) where each action is one of:'
-            : 'Shape: {"actions":[ ... ]} where each action is one of:',
+            : (slide as { sentences?: unknown[] } | null)?.sentences?.length
+                ? 'Shape: {"actions":[ ... ],"keySentence":string} ("keySentence" is a top-level key next to "actions", not an action) where each action is one of:'
+                : 'Shape: {"actions":[ ... ]} where each action is one of:',
         '{"type":"layout","variant":<one of the slide\'s "variants", not the current "layout">}',
         '{"type":"emphasize","elementId":string,"words":[1-3 words or short phrases copied exactly from that text, e.g. the key number]}',
         '{"type":"shorten","elementId":string,"text":<the same message, shorter, every number and name kept>}',
@@ -99,6 +102,9 @@ export const beautifyUser = (slide: unknown) =>
         "Use shorten or bullets on an element, not both.",
         ...((slide as { list?: unknown[] } | null)?.list?.length
             ? ['The slide has a "list": also return "redesign":{"layout":"grid"|"steps"|"timeline","items":[one per list item, same order: {"icon":<icon name>,"heading":<2-4 words from the item>,"text":<the item copy-edited: correct its spelling, grammar and spacing mistakes (e.g. "Full fill my Every Month Target" -> "Fulfil my every month target", "in every farms" -> "on every farm"); keep its words, numbers and names>}]}.']
+            : []),
+        ...((slide as { sentences?: unknown[] } | null)?.sentences?.length
+            ? ['The slide has "sentences": also return "keySentence": the one most important sentence, copied exactly from "sentences" (same words, numbers and punctuation).']
             : []),
         `Slide: ${JSON.stringify(slide)}`,
     ].join("\n");

@@ -15,7 +15,7 @@ import { VOICE_CAPS, WHISPER_MODELS, checkAudio, resolveLang, sniffAudio, transc
 import { INFOGRAPHIC_ICONS, LAYOUT_SCHEMAS, clipText, infographicSchema, infographicSchemaFor, infographicUser, normalizeIcon } from "../lib/ai/infographic";
 import { infographicSystem } from "../lib/ai/presentation-prompts";
 import { beautifySystem, beautifyUser } from "../lib/ai/presentation-prompts";
-import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, finishRedesign, headingFrom, keepsFacts, lightEdit, namesIn, prepareBeautify } from "../lib/ai/beautify";
+import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, finishKeySentence, finishRedesign, headingFrom, keepsFacts, lightEdit, namesIn, prepareBeautify } from "../lib/ai/beautify";
 import Groq from "groq-sdk";
 
 (async () => {
@@ -959,6 +959,46 @@ import Groq from "groq-sdk";
         assert.ok(!headingFrom("Increase feed sale by 20% from last year.", "Feed sale 25%"));
         assert.ok(!headingFrom("Visit every farm regularly.", "Excellent profit growth"));
 
+        // paragraph slides: one key sentence, verbatim, from the sentences the app sent
+        const sentences = [
+            "This year our team worked with 42 farmers across Gazipur.",
+            "Feed sale increased by 18% compared to last year, the best result in five years.",
+            "Mortality stayed under 4% even in the hot months of May and June.",
+            "Next year we plan to reach 60 farmers. Call 01712345678 for details.",
+        ];
+        const paraSlide = beautifySlideSchema.parse({
+            type: "custom", layout: "imported", variants: [],
+            elements: [{ id: "t", kind: "text", x: 80, y: 30, w: 900, h: 70, text: "Overview" }, { id: "b", kind: "text", x: 80, y: 140, w: 1100, h: 500, text: sentences.join(" ") }],
+            sentences,
+        });
+        const pp2 = prepareBeautify(paraSlide, beautifyUser);
+        assert.deepEqual(pp2.sentences, sentences);
+        assert.match(pp2.user, /"keySentence"/, "the prompt asks for a key sentence");
+        assert.match(pp2.user, /"sentences":\["This year our team/);
+        assert.doesNotMatch(pp2.user, /01712345678/, "phone masked in the sentences too");
+        assert.doesNotMatch(lp.user, /"keySentence"/, "a list slide: no key sentence asked");
+        assert.doesNotMatch(prepareBeautify(slide, beautifyUser).user, /"keySentence"/, "no sentences: no key sentence asked");
+        assert.match(beautifySystem("en", BEAUTIFY_ICON_LIST), /keySentence/);
+        // a fake model reply (JSON as Groq returns it): spacing / final stop differences are fine, the app's copy comes back
+        const keyReply = beautifyOutSchema.parse(JSON.parse(JSON.stringify({ actions: [{ type: "layout", variant: "nope" }], keySentence: "  Feed sale increased by 18% compared to last year,  the best result in five years" })));
+        const kr = finishBeautify(keyReply, pp2);
+        assert.equal(kr.keySentence, sentences[1], "verbatim sentence accepted, returned as sent");
+        assert.deepEqual(kr.actions, []);
+        // reworded, a changed number, merged sentences, made up, not a string: refused
+        for (const bad of ["Feed sales grew 18% compared to last year, the best result in five years.", "Feed sale increased by 20% compared to last year, the best result in five years.",
+            `${sentences[0]} ${sentences[1]}`, "Our team is the best in Bangladesh.", 2, { text: sentences[1] }, ""]) {
+            assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], keySentence: bad }), pp2).keySentence, undefined, `refused: ${JSON.stringify(bad)}`);
+        }
+        // masked phone restored before the check
+        assert.equal(finishKeySentence("Next year we plan to reach 60 farmers. Call [P1] for details.", pp2), sentences[3]);
+        // sent as an action instead: taken all the same
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [{ type: "keySentence", text: sentences[2] }] }), pp2).keySentence, sentences[2]);
+        // no sentences sent (an older app): never a key sentence, the old reply shape still works
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], keySentence: sentences[1] }), p).keySentence, undefined);
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [] }), pp2).keySentence, undefined);
+        assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: [], sentences: Array.from({ length: 13 }, () => "x") }).success, "at most 12 sentences");
+        assert.equal(beautifySlideSchema.parse({ type: "text", elements: [], sentences: ["y".repeat(500)] }).sentences![0].length, 240, "long sentence cut");
+
         // live smoke (no DB): npx tsx scripts/verify-ai-presentation.ts --live [--list]
         if (process.argv.includes("--live")) {
             require("dotenv/config");
@@ -972,7 +1012,7 @@ import Groq from "groq-sdk";
                 ],
             });
             // --list: only the list slide (one call)
-            const live = ([["text slide", slide], ["chart slide", chartSlide], ["list slide", listSlide]] as const).filter(([n]) => !process.argv.includes("--list") || n === "list slide");
+            const live = ([["text slide", slide], ["chart slide", chartSlide], ["list slide", listSlide], ["paragraph slide", paraSlide]] as const).filter(([n]) => !process.argv.includes("--list") || n === "list slide");
             for (const [name, s] of live) {
                 const pp = prepareBeautify(s, beautifyUser);
                 const t0 = Date.now();
@@ -981,6 +1021,7 @@ import Groq from "groq-sdk";
                 console.log(`live beautify (${name}, ${Date.now() - t0} ms): model ${reply.actions.length} actions, kept ${done.actions.length}`);
                 console.log(JSON.stringify(done.actions, null, 1));
                 if (done.redesign) console.log(JSON.stringify(done.redesign, null, 1));
+                if (pp.sentences) console.log(`key sentence: model ${JSON.stringify(reply.keySentence)} -> kept ${JSON.stringify(done.keySentence)}`);
             }
         }
     }
