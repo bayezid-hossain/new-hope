@@ -60,4 +60,15 @@ assert.equal(S.closing, 51200);
 const S2 = buildStatement({ openingBalance: 0, entries: [e2], from: d("2027-01-01"), to: new Date("2027-01-03T00:00:00.000Z") });
 assert.equal(S2.rows.length, 2);
 
+// Periods are Asia/Dhaka calendar days: 2027-01-03T20:00Z is Dhaka 4 Jan 02:00
+const late: LedgerEntry = { ...base, id: "e5", purpose: "security_money", entryDate: new Date("2027-01-03T20:00:00.000Z"), status: "active", amount: 1000, sales: [] };
+const S3 = buildStatement({ openingBalance: 0, entries: [late], from: d("2027-01-01"), to: d("2027-01-03") });
+assert.equal(S3.rows.length, 0);               // not in a period ending 3 Jan
+assert.equal(S3.closing, 0);
+const S4 = buildStatement({ openingBalance: 0, entries: [late], from: d("2027-01-04"), to: d("2027-01-04") });
+assert.equal(S4.rows.length, 1);               // in a period starting 4 Jan
+assert.equal(S4.opening, 0);
+const S5 = buildStatement({ openingBalance: 0, entries: [late], from: d("2027-01-05"), to: d("2027-01-06") });
+assert.equal(S5.opening, -1000);               // rolls into opening of a later period
+
 console.log("verify-money-ledger: ok");

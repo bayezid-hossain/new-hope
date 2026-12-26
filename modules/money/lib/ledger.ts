@@ -76,19 +76,24 @@ export type StatementRow = {
     balance: number;
 };
 
-const endOfDay = (d: Date) => { const x = new Date(d); x.setUTCHours(23, 59, 59, 999); return x; };
+/** Officers are in Asia/Dhaka (UTC+6, no DST): statement periods are Dhaka calendar days. */
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+const dhakaParts = (d: Date) => { const x = new Date(d.getTime() + DHAKA_OFFSET_MS); return [x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate()] as const; };
+const dhakaDayStart = (d: Date) => { const [y, m, day] = dhakaParts(d); return new Date(Date.UTC(y, m, day) - DHAKA_OFFSET_MS); };
+const dhakaDayEnd = (d: Date) => { const [y, m, day] = dhakaParts(d); return new Date(Date.UTC(y, m, day, 23, 59, 59, 999) - DHAKA_OFFSET_MS); };
 
 /** Statement for [from, to]: opening roll-up, one Invoice per sale, one Receipt per security entry. Reverted excluded. */
 export function buildStatement(input: { openingBalance: number; entries: LedgerEntry[]; from: Date; to: Date }) {
-    const to = endOfDay(input.to);
+    const from = dhakaDayStart(input.from);
+    const to = dhakaDayEnd(input.to);
     const active = input.entries.filter((e) => e.status === "active").sort(chrono);
     let opening = input.openingBalance;
-    for (const e of active) if (e.entryDate < input.from) opening += signedAmount(e);
+    for (const e of active) if (e.entryDate < from) opening += signedAmount(e);
     let bal = opening;
     let totalKg = 0;
     const rows: StatementRow[] = [];
     for (const e of active) {
-        if (e.entryDate < input.from || e.entryDate > to) continue;
+        if (e.entryDate < from || e.entryDate > to) continue;
         if (e.purpose === "broiler_sale") {
             for (const s of e.sales) {
                 bal += s.amount;
