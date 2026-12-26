@@ -2400,6 +2400,9 @@ export const officerSalesRouter = createTRPCRouter({
                 const allEventIds = allEventsInCycle.map(e => e.id);
                 if (allEventIds.length === 0) return { success: true };
 
+                const { assertSalesNotInMoneyInfo } = await import("@/modules/money/server/sale-guard");
+                await assertSalesNotInMoneyInfo(tx, allEventIds);
+
                 // Calculate mortality to revert
                 // We identify mortality logs created during sales by the note pattern
                 const mortalityToRevert = await tx

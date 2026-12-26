@@ -322,6 +322,9 @@ export const adminCyclesRouter = createTRPCRouter({
     deleteHistory: adminProcedure
         .input(z.object({ id: z.string() }))
         .mutation(async ({ ctx, input }) => {
+            const saleIds = (await ctx.db.select({ id: saleEvents.id }).from(saleEvents).where(eq(saleEvents.historyId, input.id))).map((r: { id: string }) => r.id);
+            const { assertSalesNotInMoneyInfo } = await import("@/modules/money/server/sale-guard");
+            await assertSalesNotInMoneyInfo(ctx.db, saleIds);
             await ctx.db.delete(cycleHistory).where(eq(cycleHistory.id, input.id));
             return { success: true };
         }),

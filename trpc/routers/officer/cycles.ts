@@ -871,6 +871,11 @@ export const officerCyclesRouter = createTRPCRouter({
                     }
                 }
 
+                // 1b. Block if any sale of this cycle is in Money info (sales are deleted below)
+                const saleIds = (await tx.select({ id: saleEvents.id }).from(saleEvents).where(eq(saleEvents.historyId, input.historyId))).map((r: { id: string }) => r.id);
+                const { assertSalesNotInMoneyInfo } = await import("@/modules/money/server/sale-guard");
+                await assertSalesNotInMoneyInfo(tx, saleIds);
+
                 // 2. Move back to Cycles (Active)
                 // RESET: When reopening, we reset birdsOut/birdsRejected because we delete all sales reports.
                 const [restoredCycle] = await tx.insert(cycles).values({
