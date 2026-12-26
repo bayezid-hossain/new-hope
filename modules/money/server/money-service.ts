@@ -32,7 +32,11 @@ const isUniqueViolation = (err: any, constraint?: string) => {
     return e.code === "23505" && (!constraint || !e.constraint || e.constraint === constraint);
 };
 
-const endOfDay = (d: Date) => { const x = new Date(d); x.setUTCHours(23, 59, 59, 999); return x; };
+// Officers are in Asia/Dhaka (UTC+6, no DST): date-range filters use Dhaka calendar days, like buildStatement.
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+const dhakaParts = (d: Date) => { const x = new Date(d.getTime() + DHAKA_OFFSET_MS); return [x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate()] as const; };
+const dhakaDayStart = (d: Date) => { const [y, m, day] = dhakaParts(d); return new Date(Date.UTC(y, m, day) - DHAKA_OFFSET_MS); };
+const dhakaDayEnd = (d: Date) => { const [y, m, day] = dhakaParts(d); return new Date(Date.UTC(y, m, day, 23, 59, 59, 999) - DHAKA_OFFSET_MS); };
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /** Farmer must be in the org, not deleted, and (officer scope) owned by the officer. */
@@ -174,8 +178,8 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
     }
 
     const q = input.search?.trim().toLowerCase();
-    const from = input.from ?? null;
-    const to = input.to ? endOfDay(input.to) : null;
+    const from = input.from ? dhakaDayStart(input.from) : null;
+    const to = input.to ? dhakaDayEnd(input.to) : null;
     const filter = input.filter ?? "all";
     const items = all
         .filter((i) => !q || i.name.toLowerCase().includes(q) || (i.code ?? "").toLowerCase().includes(q))
