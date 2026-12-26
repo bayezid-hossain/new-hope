@@ -1,0 +1,529 @@
+// Money info: DB loaders and mutations, scoped by { orgId, officerId? }.
+// Officer routes pin officerId to the caller; management routes leave it unset (org-wide) or narrow it.
+import {
+    bankBranches, cycleHistory, cycles, farmer, farmerSecurityMoneyLogs, moneyAccountLogs, moneyAccounts,
+    moneyEntries, moneyEntryLogs, moneyEntrySales, pricePolicies, saleEvents, saleReports, user,
+} from "@/db/schema";
+import { pickPolicy } from "@/modules/pricing/lib/pick-policy";
+import { TRPCError } from "@trpc/server";
+import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import {
+    buildStatement, canAskDoc, computeLedger, entryAmount, saleValue, type LedgerEntry, type LedgerSale,
+} from "../lib/ledger";
+import type { EntryInput, ListInput } from "./schemas";
+
+export type Scope = { orgId: string; officerId?: string };
+
+/**
+ * Applies a requested officer filter to a scope. It can only narrow: the org never changes,
+ * and a scope already pinned to an officer keeps its own officerId.
+ */
+export const narrowScopeToOfficer = (scope: Scope, officerId?: string | null): Scope =>
+    scope.officerId || !officerId ? scope : { ...scope, officerId };
+
+const SALE_CONFLICT = "This sale was just added elsewhere";
+
+const pgError = (err: any): { code?: string; constraint?: string } => {
+    const e = err?.code ? err : err?.cause;
+    return { code: e?.code, constraint: e?.constraint };
+};
+const isUniqueViolation = (err: any, constraint?: string) => {
+    const e = pgError(err);
+    return e.code === "23505" && (!constraint || !e.constraint || e.constraint === constraint);
+};
+
+const endOfDay = (d: Date) => { const x = new Date(d); x.setUTCHours(23, 59, 59, 999); return x; };
+const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+
+/** Farmer must be in the org, not deleted, and (officer scope) owned by the officer. */
+export async function getScopedFarmer(db: any, scope: Scope, farmerId: string) {
+    const f = await db.query.farmer.findFirst({ where: and(eq(farmer.id, farmerId), eq(farmer.organizationId, scope.orgId)) });
+    if (!f || f.status === "deleted" || (scope.officerId && f.officerId !== scope.officerId)) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Farmer not found" });
+    }
+    return f as typeof farmer.$inferSelect;
+}
+
+/** Sale type label for a sale: "<bird type> sale", default "Broiler sale". */
+const saleTypeLabel = (birdType: string | null | undefined) => `${birdType?.trim() || "Broiler"} sale`;
+
+/** Loads entries (with live sale values) for many farmers. */
+export async function loadEntries(db: any, farmerIds: string[]): Promise<Map<string, LedgerEntry[]>> {
+    const out = new Map<string, LedgerEntry[]>();
+    if (farmerIds.length === 0) return out;
+    const rows = await db.select().from(moneyEntries).where(inArray(moneyEntries.farmerId, farmerIds));
+    const entryIds = rows.map((r: any) => r.id);
+    const links = entryIds.length === 0 ? [] : await db
+        .select({
+            entryId: moneyEntrySales.entryId,
+            saleEventId: saleEvents.id,
+            saleDate: saleEvents.saleDate,
+            evWeight: saleEvents.totalWeight,
+            evAmount: saleEvents.totalAmount,
+            repWeight: saleReports.totalWeight,
+            repAmount: saleReports.totalAmount,
+            cycleBird: cycles.birdType,
+            historyBird: cycleHistory.birdType,
+        })
+        .from(moneyEntrySales)
+        .innerJoin(saleEvents, eq(saleEvents.id, moneyEntrySales.saleEventId))
+        .leftJoin(saleReports, eq(saleReports.id, saleEvents.selectedReportId))
+        .leftJoin(cycles, eq(cycles.id, saleEvents.cycleId))
+        .leftJoin(cycleHistory, eq(cycleHistory.id, saleEvents.historyId))
+        .where(inArray(moneyEntrySales.entryId, entryIds));
+    const salesByEntry = new Map<string, LedgerSale[]>();
+    for (const l of links) {
+        const v = saleValue({ totalWeight: l.evWeight, totalAmount: l.evAmount }, l.repAmount == null ? null : { totalWeight: l.repWeight, totalAmount: l.repAmount });
+        const list = salesByEntry.get(l.entryId) ?? [];
+        list.push({ saleEventId: l.saleEventId, saleDate: l.saleDate, kg: v.kg, amount: v.amount, saleType: saleTypeLabel(l.cycleBird ?? l.historyBird) });
+        salesByEntry.set(l.entryId, list);
+    }
+    for (const r of rows) {
+        const sales = (salesByEntry.get(r.id) ?? []).sort((a, b) => b.saleDate.getTime() - a.saleDate.getTime());
+        const e: LedgerEntry = {
+            id: r.id, purpose: r.purpose, entryDate: r.entryDate, status: r.status,
+            amount: r.amount == null ? null : Number(r.amount), sales,
+            orderNo: r.orderNo, bankCode: r.bankCode, fromBankCode: r.fromBankCode, bankNote: r.bankNote,
+            bankCharge: r.bankCharge == null ? null : Number(r.bankCharge), branchName: r.branchName, note: r.note,
+            revertReason: r.revertReason, revertedAmount: r.revertedAmount == null ? null : Number(r.revertedAmount),
+            createdAt: r.createdAt,
+        };
+        const list = out.get(r.farmerId) ?? [];
+        list.push(e);
+        out.set(r.farmerId, list);
+    }
+    return out;
+}
+
+/** Current DOC price for an officer (officer override, else org default), or null. */
+export async function docPriceFor(db: any, orgId: string, officerId: string): Promise<number | null> {
+    const rows = await db.select().from(pricePolicies).where(and(
+        eq(pricePolicies.organizationId, orgId),
+        or(isNull(pricePolicies.officerId), eq(pricePolicies.officerId, officerId)),
+    ));
+    const p = pickPolicy(rows, officerId, new Date());
+    return p ? Number(p.docPricePerBird) : null;
+}
+
+/** Running DOC per farmer (sum of doc on active cycles). */
+async function runningDoc(db: any, farmerIds: string[]) {
+    const m = new Map<string, number>();
+    if (farmerIds.length === 0) return m;
+    const rows = await db.select({ farmerId: cycles.farmerId, doc: sql<number>`COALESCE(SUM(${cycles.doc}),0)::int` })
+        .from(cycles).where(and(inArray(cycles.farmerId, farmerIds), eq(cycles.status, "active"))).groupBy(cycles.farmerId);
+    for (const r of rows) m.set(r.farmerId, Number(r.doc));
+    return m;
+}
+
+async function loadAccounts(db: any, farmerIds: string[]) {
+    const m = new Map<string, { openingBalance: number; cutoffDate: Date }>();
+    if (farmerIds.length === 0) return m;
+    const rows = await db.select().from(moneyAccounts).where(inArray(moneyAccounts.farmerId, farmerIds));
+    for (const r of rows) m.set(r.farmerId, { openingBalance: Number(r.openingBalance), cutoffDate: r.cutoffDate });
+    return m;
+}
+
+async function getAccount(db: any, farmerId: string) {
+    const [a] = await db.select().from(moneyAccounts).where(eq(moneyAccounts.farmerId, farmerId)).limit(1);
+    return a ? { openingBalance: Number(a.openingBalance), cutoffDate: a.cutoffDate as Date } : null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------
+
+export type ListItem = {
+    farmerId: string; name: string; code: string | null; location: string | null; officerId: string;
+    opened: boolean; balance: number; canAsk: number | null; runningDoc: number;
+};
+
+/** Farmers in scope with balance, Can ask and running DOC. Tiles cover the whole scope (before search/filter). */
+export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}) {
+    const conds = [eq(farmer.organizationId, scope.orgId), eq(farmer.status, "active")];
+    if (scope.officerId) conds.push(eq(farmer.officerId, scope.officerId));
+    const farmers = await db.select({
+        id: farmer.id, name: farmer.name, code: farmer.code, location: farmer.location, officerId: farmer.officerId,
+    }).from(farmer).where(and(...conds));
+    const ids = farmers.map((f: any) => f.id as string);
+    const [accounts, entries, docs] = await Promise.all([loadAccounts(db, ids), loadEntries(db, ids), runningDoc(db, ids)]);
+
+    const priceCache = new Map<string, Promise<number | null>>();
+    const priceOf = (officerId: string) => {
+        if (!priceCache.has(officerId)) priceCache.set(officerId, docPriceFor(db, scope.orgId, officerId));
+        return priceCache.get(officerId)!;
+    };
+
+    const all: (ListItem & { entryDates: Date[] })[] = [];
+    for (const f of farmers) {
+        const acc = accounts.get(f.id);
+        const es = entries.get(f.id) ?? [];
+        const balance = acc ? computeLedger(acc.openingBalance, es).balance : 0;
+        const canAsk = balance < 0 ? canAskDoc(balance, await priceOf(f.officerId)) : null;
+        all.push({
+            farmerId: f.id, name: f.name, code: f.code, location: f.location, officerId: f.officerId,
+            opened: !!acc, balance, canAsk, runningDoc: docs.get(f.id) ?? 0,
+            entryDates: es.map((e) => e.entryDate),
+        });
+    }
+
+    const toCollect = { total: 0, count: 0 };
+    const advance = { total: 0, count: 0 };
+    for (const i of all) {
+        if (i.balance > 0) { toCollect.total += i.balance; toCollect.count++; }
+        else if (i.balance < 0) { advance.total += i.balance; advance.count++; }
+    }
+
+    const q = input.search?.trim().toLowerCase();
+    const from = input.from ?? null;
+    const to = input.to ? endOfDay(input.to) : null;
+    const filter = input.filter ?? "all";
+    const items = all
+        .filter((i) => !q || i.name.toLowerCase().includes(q) || (i.code ?? "").toLowerCase().includes(q))
+        .filter((i) => (!from && !to) || i.entryDates.some((d) => (!from || d >= from) && (!to || d <= to)))
+        .filter((i) => filter === "all" || (filter === "collect" ? i.balance > 0 : i.balance < 0))
+        .sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name))
+        .map(({ entryDates: _drop, ...rest }) => rest);
+
+    return { items, toCollect, advance };
+}
+
+/** Dashboard alert: farmers with a positive balance. */
+export async function summary(db: any, scope: Scope) {
+    const r = await list(db, scope, { filter: "collect" });
+    return {
+        total: r.toCollect.total,
+        count: r.toCollect.count,
+        top: r.items.slice(0, 3).map((i) => ({ farmerId: i.farmerId, name: i.name, code: i.code, balance: i.balance })),
+        advance: r.advance,
+    };
+}
+
+export async function farmerDetail(db: any, scope: Scope, farmerId: string) {
+    const f = await getScopedFarmer(db, scope, farmerId);
+    const [account, entriesMap, docs, docPrice] = await Promise.all([
+        getAccount(db, farmerId), loadEntries(db, [farmerId]), runningDoc(db, [farmerId]), docPriceFor(db, scope.orgId, f.officerId),
+    ]);
+    const entries = entriesMap.get(farmerId) ?? [];
+    const ledger = computeLedger(account?.openingBalance ?? 0, entries);
+
+    const logs: Record<string, Array<{ kind: string; reason: string | null; changedAt: Date; changedByName: string | null }>> = {};
+    if (entries.length > 0) {
+        const rows = await db.select({
+            entryId: moneyEntryLogs.entryId, kind: moneyEntryLogs.kind, reason: moneyEntryLogs.reason,
+            changedAt: moneyEntryLogs.changedAt, changedByName: user.name,
+        }).from(moneyEntryLogs)
+            .leftJoin(user, eq(user.id, moneyEntryLogs.changedBy))
+            .where(inArray(moneyEntryLogs.entryId, entries.map((e) => e.id)))
+            .orderBy(desc(moneyEntryLogs.changedAt));
+        for (const r of rows) (logs[r.entryId] ??= []).push({ kind: r.kind, reason: r.reason, changedAt: r.changedAt, changedByName: r.changedByName });
+    }
+    const accountLogs = await db.select({
+        kind: moneyAccountLogs.kind, changedAt: moneyAccountLogs.changedAt, changedByName: user.name,
+    }).from(moneyAccountLogs)
+        .leftJoin(user, eq(user.id, moneyAccountLogs.changedBy))
+        .where(eq(moneyAccountLogs.farmerId, farmerId))
+        .orderBy(desc(moneyAccountLogs.changedAt));
+
+    return {
+        farmer: { id: f.id, name: f.name, code: f.code, location: f.location, securityMoney: Number(f.securityMoney), officerId: f.officerId },
+        account,
+        balance: ledger.balance,
+        canAsk: canAskDoc(ledger.balance, docPrice),
+        docPrice,
+        runningDoc: docs.get(farmerId) ?? 0,
+        rows: ledger.rows,
+        logs,
+        accountLogs,
+    };
+}
+
+/** Sales of the farmer (via active cycle or archived history). */
+function farmerSalesQuery(db: any, farmerId: string) {
+    return db.select({
+        saleEventId: saleEvents.id,
+        saleDate: saleEvents.saleDate,
+        evWeight: saleEvents.totalWeight,
+        evAmount: saleEvents.totalAmount,
+        repWeight: saleReports.totalWeight,
+        repAmount: saleReports.totalAmount,
+        cycleName: sql<string | null>`COALESCE(${cycles.name}, ${cycleHistory.cycleName})`,
+        doc: sql<number | null>`COALESCE(${cycles.doc}, ${cycleHistory.doc})`,
+        cycleBird: cycles.birdType,
+        historyBird: cycleHistory.birdType,
+    })
+        .from(saleEvents)
+        .leftJoin(saleReports, eq(saleReports.id, saleEvents.selectedReportId))
+        .leftJoin(cycles, eq(cycles.id, saleEvents.cycleId))
+        .leftJoin(cycleHistory, eq(cycleHistory.id, saleEvents.historyId))
+        .where(or(eq(cycles.farmerId, farmerId), eq(cycleHistory.farmerId, farmerId)));
+}
+
+export async function availableSales(db: any, scope: Scope, input: { farmerId: string; includeOlder?: boolean; entryId?: string }) {
+    await getScopedFarmer(db, scope, input.farmerId);
+    if (input.entryId) {
+        const [e] = await db.select({ farmerId: moneyEntries.farmerId }).from(moneyEntries).where(eq(moneyEntries.id, input.entryId)).limit(1);
+        if (!e || e.farmerId !== input.farmerId) throw new TRPCError({ code: "NOT_FOUND", message: "Entry not found" });
+    }
+    const account = await getAccount(db, input.farmerId);
+    const sales = await farmerSalesQuery(db, input.farmerId).orderBy(desc(saleEvents.saleDate));
+    const ids = sales.map((s: any) => s.saleEventId as string);
+    const links = ids.length === 0 ? [] : await db.select({ saleEventId: moneyEntrySales.saleEventId, entryId: moneyEntrySales.entryId })
+        .from(moneyEntrySales)
+        .where(and(inArray(moneyEntrySales.saleEventId, ids), eq(moneyEntrySales.active, true)));
+    const linkOf = new Map<string, string>(links.map((l: any) => [l.saleEventId, l.entryId]));
+
+    const out = [];
+    for (const s of sales) {
+        const linked = linkOf.get(s.saleEventId);
+        const inThisEntry = !!input.entryId && linked === input.entryId;
+        if (linked && !inThisEntry) continue;
+        const olderThanCutoff = !!account && s.saleDate < account.cutoffDate;
+        if (olderThanCutoff && !input.includeOlder && !inThisEntry) continue;
+        const v = saleValue({ totalWeight: s.evWeight, totalAmount: s.evAmount }, s.repAmount == null ? null : { totalWeight: s.repWeight, totalAmount: s.repAmount });
+        out.push({
+            saleEventId: s.saleEventId as string, saleDate: s.saleDate as Date, kg: v.kg, amount: v.amount,
+            saleType: saleTypeLabel(s.cycleBird ?? s.historyBird), cycleName: s.cycleName as string | null,
+            doc: s.doc == null ? null : Number(s.doc), olderThanCutoff, inThisEntry,
+        });
+    }
+    return out;
+}
+
+export async function statement(db: any, scope: Scope, input: { farmerId: string; from: Date; to: Date }) {
+    const f = await getScopedFarmer(db, scope, input.farmerId);
+    const account = await getAccount(db, input.farmerId);
+    if (!account) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Set the opening balance first" });
+    const entries = (await loadEntries(db, [input.farmerId])).get(input.farmerId) ?? [];
+    const [officer] = await db.select({ name: user.name }).from(user).where(eq(user.id, f.officerId)).limit(1);
+    return {
+        farmer: { name: f.name, code: f.code, location: f.location },
+        preparedBy: (officer?.name as string | undefined) ?? null,
+        ...buildStatement({ openingBalance: account.openingBalance, entries, from: input.from, to: input.to }),
+    };
+}
+
+/** Branch suggestions for a bank, shared across all organizations. */
+export async function branches(db: any, _scope: Scope, input: { bankCode: string; q?: string }) {
+    const q = input.q?.trim() ?? "";
+    const conds = [eq(bankBranches.bankCode, input.bankCode)];
+    if (q) conds.push(ilike(bankBranches.name, `%${escapeLike(q)}%`));
+    const rows = await db.selectDistinctOn([sql`lower(${bankBranches.name})`], { name: bankBranches.name })
+        .from(bankBranches)
+        .where(and(...conds))
+        .orderBy(sql`lower(${bankBranches.name})`, asc(bankBranches.name))
+        .limit(30);
+    return rows.map((r: any) => ({ name: r.name as string }));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mutations
+// ---------------------------------------------------------------------------------------------
+
+export async function openAccount(db: any, scope: Scope, userId: string, input: { farmerId: string; openingBalance: number; cutoffDate: Date }) {
+    await getScopedFarmer(db, scope, input.farmerId);
+    try {
+        return await db.transaction(async (tx: any) => {
+            const existing = await getAccount(tx, input.farmerId);
+            if (existing) throw new TRPCError({ code: "CONFLICT", message: "Opening balance is already set for this farmer" });
+            await tx.insert(moneyAccounts).values({
+                farmerId: input.farmerId, openingBalance: String(input.openingBalance), cutoffDate: input.cutoffDate, createdBy: userId,
+            });
+            await tx.insert(moneyAccountLogs).values({ farmerId: input.farmerId, kind: "Opened", changedBy: userId });
+            return { ok: true as const };
+        });
+    } catch (err) {
+        if (isUniqueViolation(err)) throw new TRPCError({ code: "CONFLICT", message: "Opening balance is already set for this farmer" });
+        throw err;
+    }
+}
+
+export async function updateAccount(db: any, scope: Scope, userId: string, input: { farmerId: string; openingBalance?: number; cutoffDate?: Date }) {
+    await getScopedFarmer(db, scope, input.farmerId);
+    return db.transaction(async (tx: any) => {
+        const [acc] = await tx.select().from(moneyAccounts).where(eq(moneyAccounts.farmerId, input.farmerId)).for("update");
+        if (!acc) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Set the opening balance first" });
+        const kinds: string[] = [];
+        const set: Record<string, unknown> = {};
+        if (input.openingBalance !== undefined && input.openingBalance !== Number(acc.openingBalance)) {
+            set.openingBalance = String(input.openingBalance);
+            kinds.push("Opening balance changed");
+        }
+        if (input.cutoffDate !== undefined && input.cutoffDate.getTime() !== new Date(acc.cutoffDate).getTime()) {
+            set.cutoffDate = input.cutoffDate;
+            kinds.push("Cutoff date changed");
+        }
+        if (kinds.length === 0) return { ok: true as const };
+        await tx.update(moneyAccounts).set({ ...set, updatedAt: new Date() }).where(eq(moneyAccounts.id, acc.id));
+        await tx.insert(moneyAccountLogs).values(kinds.map((kind) => ({ farmerId: input.farmerId, kind, changedBy: userId })));
+        return { ok: true as const };
+    });
+}
+
+/** Adds delta to farmer.securityMoney and logs it. Atomic in SQL; skipped when delta is 0. */
+async function adjustSecurity(tx: any, farmerId: string, delta: number, userId: string, reason: string) {
+    if (delta === 0) return;
+    const [row] = await tx.update(farmer)
+        .set({ securityMoney: sql`${farmer.securityMoney} + ${String(delta)}::numeric`, updatedAt: new Date() })
+        .where(eq(farmer.id, farmerId))
+        .returning({ newAmount: farmer.securityMoney });
+    const newAmount = Number(row.newAmount);
+    const round2 = (x: number) => Math.round(x * 100) / 100;
+    await tx.insert(farmerSecurityMoneyLogs).values({
+        farmerId, previousAmount: String(round2(newAmount - delta)), newAmount: row.newAmount, changedBy: userId, reason,
+    });
+}
+
+/** Saves a typed branch for suggestions unless the same bank already has it (any org, case-insensitive). */
+async function rememberBranch(tx: any, orgId: string, bankCode: string, name: string | null) {
+    const n = name?.trim();
+    if (!n) return;
+    const [hit] = await tx.select({ id: bankBranches.id }).from(bankBranches)
+        .where(and(eq(bankBranches.bankCode, bankCode), sql`lower(${bankBranches.name}) = lower(${n})`)).limit(1);
+    if (!hit) await tx.insert(bankBranches).values({ bankCode, name: n, organizationId: orgId });
+}
+
+/** Checks every sale belongs to the farmer and none is in another active entry. */
+async function assertSalesUsable(tx: any, farmerId: string, saleEventIds: string[], exceptEntryId?: string) {
+    const own = await farmerSalesQuery(tx, farmerId);
+    const ownIds = new Set(own.map((s: any) => s.saleEventId as string));
+    if (saleEventIds.some((id) => !ownIds.has(id))) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "A picked sale doesn't belong to this farmer" });
+    }
+    const conds = [inArray(moneyEntrySales.saleEventId, saleEventIds), eq(moneyEntrySales.active, true)];
+    if (exceptEntryId) conds.push(ne(moneyEntrySales.entryId, exceptEntryId));
+    const [taken] = await tx.select({ id: moneyEntrySales.id }).from(moneyEntrySales).where(and(...conds)).limit(1);
+    if (taken) throw new TRPCError({ code: "CONFLICT", message: SALE_CONFLICT });
+}
+
+const bankFields = (i: EntryInput) => ({
+    bankCode: i.bankCode, fromBankCode: i.fromBankCode, bankNote: i.bankNote,
+    bankCharge: i.bankCharge == null ? null : String(i.bankCharge), branchName: i.branchName, note: i.note,
+});
+
+/** Runs a transaction, turning a race on the active-sale unique index into CONFLICT. */
+async function withSaleConflict<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+        return await fn();
+    } catch (err) {
+        if (isUniqueViolation(err, "uq_money_entry_sales_active_sale")) throw new TRPCError({ code: "CONFLICT", message: SALE_CONFLICT });
+        throw err;
+    }
+}
+
+export async function createEntry(db: any, scope: Scope, userId: string, farmerId: string, input: EntryInput) {
+    const f = await getScopedFarmer(db, scope, farmerId);
+    return withSaleConflict(() => db.transaction(async (tx: any) => {
+        const account = await getAccount(tx, farmerId);
+        if (!account) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Set the opening balance first" });
+
+        const base = {
+            organizationId: f.organizationId, officerId: f.officerId, farmerId, purpose: input.purpose,
+            entryDate: input.entryDate, createdBy: userId, ...bankFields(input),
+        };
+        let id: string;
+        if (input.purpose === "broiler_sale") {
+            const saleIds = [...new Set(input.saleEventIds)];
+            await assertSalesUsable(tx, farmerId, saleIds);
+            const [row] = await tx.insert(moneyEntries).values({ ...base, amount: null, orderNo: input.orderNo }).returning({ id: moneyEntries.id });
+            id = row.id;
+            await tx.insert(moneyEntrySales).values(saleIds.map((saleEventId) => ({ entryId: id, saleEventId, active: true })));
+        } else {
+            const [row] = await tx.insert(moneyEntries).values({ ...base, amount: String(input.amount), orderNo: null }).returning({ id: moneyEntries.id });
+            id = row.id;
+            await adjustSecurity(tx, farmerId, input.amount, userId, "Money info entry");
+        }
+        await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
+        await tx.insert(moneyEntryLogs).values({ entryId: id, kind: "Created", changedBy: userId });
+        return { id };
+    }));
+}
+
+/** Entry must exist and belong to a farmer in scope. */
+async function getScopedEntry(db: any, scope: Scope, entryId: string) {
+    const [e] = await db.select().from(moneyEntries).where(and(eq(moneyEntries.id, entryId), eq(moneyEntries.organizationId, scope.orgId))).limit(1);
+    if (!e) throw new TRPCError({ code: "NOT_FOUND", message: "Entry not found" });
+    await getScopedFarmer(db, scope, e.farmerId);
+    return e as typeof moneyEntries.$inferSelect;
+}
+
+const sameNum = (a: string | null, b: number | null) => (a == null ? null : Number(a)) === b;
+
+export async function updateEntry(db: any, scope: Scope, userId: string, entryId: string, input: EntryInput) {
+    await getScopedEntry(db, scope, entryId);
+    return withSaleConflict(() => db.transaction(async (tx: any) => {
+        const [e] = await tx.select().from(moneyEntries).where(eq(moneyEntries.id, entryId)).for("update");
+        if (!e) throw new TRPCError({ code: "NOT_FOUND", message: "Entry not found" });
+        if (e.status !== "active") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Reverted entries can't be edited" });
+        if (input.purpose !== e.purpose) throw new TRPCError({ code: "BAD_REQUEST", message: "Purpose can't be changed" });
+
+        const kinds: string[] = [];
+        const set: Record<string, unknown> = { entryDate: input.entryDate, ...bankFields(input), updatedAt: new Date() };
+
+        if (input.purpose === "broiler_sale") {
+            const saleIds = [...new Set(input.saleEventIds)];
+            const current = await tx.select({ saleEventId: moneyEntrySales.saleEventId }).from(moneyEntrySales).where(eq(moneyEntrySales.entryId, entryId));
+            const before = current.map((r: any) => r.saleEventId as string).sort();
+            const after = [...saleIds].sort();
+            if (before.join(",") !== after.join(",")) {
+                await assertSalesUsable(tx, e.farmerId, saleIds, entryId);
+                await tx.delete(moneyEntrySales).where(eq(moneyEntrySales.entryId, entryId));
+                await tx.insert(moneyEntrySales).values(saleIds.map((saleEventId) => ({ entryId, saleEventId, active: true })));
+                kinds.push("Sales changed");
+            }
+            set.orderNo = input.orderNo;
+            if ((e.orderNo ?? null) !== input.orderNo) kinds.push("Order no changed");
+        } else {
+            const oldAmount = Number(e.amount ?? 0);
+            if (input.amount !== oldAmount) {
+                set.amount = String(input.amount);
+                await adjustSecurity(tx, e.farmerId, Math.round((input.amount - oldAmount) * 100) / 100, userId, "Money info entry edited");
+                kinds.push("Amount changed");
+            }
+        }
+
+        if (new Date(e.entryDate).getTime() !== input.entryDate.getTime()) kinds.push("Date changed");
+        if (e.bankCode !== input.bankCode || (e.fromBankCode ?? null) !== input.fromBankCode || (e.bankNote ?? null) !== input.bankNote
+            || !sameNum(e.bankCharge, input.bankCharge) || (e.branchName ?? null) !== input.branchName) kinds.push("Bank changed");
+        if ((e.note ?? null) !== input.note) kinds.push("Note changed");
+
+        await tx.update(moneyEntries).set(set).where(eq(moneyEntries.id, entryId));
+        await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
+        if (kinds.length > 0) await tx.insert(moneyEntryLogs).values(kinds.map((kind) => ({ entryId, kind, changedBy: userId })));
+        return { id: entryId, changed: kinds };
+    }));
+}
+
+export async function revertEntry(db: any, scope: Scope, userId: string, entryId: string, reason: string) {
+    const why = reason.trim();
+    if (why.length < 1 || why.length > 300) throw new TRPCError({ code: "BAD_REQUEST", message: "Give a reason (up to 300 characters)" });
+    const entry = await getScopedEntry(db, scope, entryId);
+    return db.transaction(async (tx: any) => {
+        const [e] = await tx.select().from(moneyEntries).where(eq(moneyEntries.id, entryId)).for("update");
+        if (!e || e.status !== "active") throw new TRPCError({ code: "PRECONDITION_FAILED", message: "This entry is already reverted" });
+        const ledgerEntry = ((await loadEntries(tx, [entry.farmerId])).get(entry.farmerId) ?? []).find((x) => x.id === entryId)!;
+        const amount = entryAmount(ledgerEntry);
+        await tx.update(moneyEntries).set({
+            status: "reverted", revertReason: why, revertedAmount: String(amount), updatedAt: new Date(),
+        }).where(eq(moneyEntries.id, entryId));
+        await tx.update(moneyEntrySales).set({ active: false }).where(eq(moneyEntrySales.entryId, entryId));
+        if (e.purpose === "security_money") {
+            await adjustSecurity(tx, e.farmerId, -Number(e.amount ?? 0), userId, "Money info entry reverted");
+        }
+        await tx.insert(moneyEntryLogs).values({ entryId, kind: "Reverted", reason: why, changedBy: userId });
+        return { id: entryId, revertedAmount: amount };
+    });
+}
+
+export async function setFarmerCode(db: any, scope: Scope, input: { farmerId: string; code: string | null }) {
+    await getScopedFarmer(db, scope, input.farmerId);
+    const code = input.code?.trim() || null;
+    try {
+        await db.update(farmer).set({ code, updatedAt: new Date() }).where(eq(farmer.id, input.farmerId));
+    } catch (err) {
+        if (isUniqueViolation(err)) {
+            throw new TRPCError({ code: "CONFLICT", message: `Another farmer in this organization already has code ${code}` });
+        }
+        throw err;
+    }
+    return { farmerId: input.farmerId, code };
+}
