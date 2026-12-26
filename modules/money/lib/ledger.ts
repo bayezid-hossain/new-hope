@@ -68,7 +68,7 @@ export type StatementRow = {
     date: Date;
     type: "Invoice" | "Receipt";
     orderNo: string | null;
-    description: string | null;     // Invoice: sale type. Receipt: null (app builds it from bank codes)
+    description: string | null;     // Invoice: sale type (unused by the app). Receipt: null. App builds both from bank codes
     bankCode: string | null;
     fromBankCode: string | null;
     kg: number | null;
@@ -98,7 +98,7 @@ export function buildStatement(input: { openingBalance: number; entries: LedgerE
             for (const s of e.sales) {
                 bal += s.amount;
                 totalKg += s.kg;
-                rows.push({ date: e.entryDate, type: "Invoice", orderNo: e.orderNo, description: s.saleType, bankCode: null, fromBankCode: null, kg: s.kg, amount: s.amount, balance: bal });
+                rows.push({ date: e.entryDate, type: "Invoice", orderNo: e.orderNo, description: s.saleType, bankCode: e.bankCode, fromBankCode: e.fromBankCode, kg: s.kg, amount: s.amount, balance: bal });
             }
         } else {
             const a = e.amount ?? 0;
