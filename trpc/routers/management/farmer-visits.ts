@@ -5,6 +5,7 @@ import {
 import {
     cycleSummaryInputSchema, idInputSchema, listInputSchema, prefillInputSchema, saveInputSchema, standardInputSchema,
 } from "@/modules/farmer-visits/server/schemas";
+import { narrowScopeToOfficer } from "@/modules/farmer-visits/lib/scope";
 import { createTRPCRouter, managementProProcedure } from "../../init";
 
 const scopeOf = (orgId: string): Scope => ({ orgId });
@@ -20,7 +21,7 @@ const assertCanEdit = (ctx: { user: { globalRole: string | null }; membership?: 
 export const managementFarmerVisitsRouter = createTRPCRouter({
     list: managementProProcedure
         .input(listInputSchema)
-        .query(({ ctx, input }) => listReports(ctx.db, scopeOf(input.orgId), input)),
+        .query(({ ctx, input }) => listReports(ctx.db, narrowScopeToOfficer(scopeOf(input.orgId), input.officerId), input)),
 
     get: managementProProcedure
         .input(idInputSchema)
