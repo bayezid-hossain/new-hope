@@ -8,7 +8,8 @@ const scopeOf = (ctx: { user: { id: string } }, input: { orgId: string }): svc.S
 
 export const officerMoneyRouter = createTRPCRouter({
     list: orgProcedure.input(listInput).query(({ ctx, input }) => svc.list(ctx.db, scopeOf(ctx, input), input)),
-    summary: orgProcedure.query(({ ctx, input }) => svc.summary(ctx.db, scopeOf(ctx, input))),
+    // officerId is accepted (and ignored) so the officer and management routers share one input shape.
+    summary: orgProcedure.input(z.object({ officerId: z.string().optional().nullable() })).query(({ ctx, input }) => svc.summary(ctx.db, scopeOf(ctx, input))),
     farmer: orgProcedure.input(z.object({ farmerId: z.string() }))
         .query(({ ctx, input }) => svc.farmerDetail(ctx.db, scopeOf(ctx, input), input.farmerId)),
     openAccount: orgProcedure.input(z.object({ farmerId: z.string(), openingBalance: z.number(), cutoffDate: z.coerce.date() }))
