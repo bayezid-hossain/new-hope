@@ -1,6 +1,6 @@
 // Field reports: new farm (prospect) visits and Saturday..Thursday weekly reports.
 // Scope: officer routes pin officerId to the caller; management passes an officer filter or null (whole org).
-import { farmer, farmerVisitReports, newFarmVisits, user, weeklyReports, type WeeklyReportDay } from "@/db/schema";
+import { farmerVisitReports, newFarmVisits, user, weeklyReports, type WeeklyReportDay } from "@/db/schema";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
 import type { NfvFields, NfvListInput, WrSaveInput } from "./schemas";
@@ -194,10 +194,9 @@ export async function wrPrefill(db: Db, scope: Scope, input: { weekStart: string
             .where(and(eq(newFarmVisits.organizationId, scope.orgId), eq(newFarmVisits.officerId, officerId),
                 gte(newFarmVisits.visitDate, input.weekStart), lte(newFarmVisits.visitDate, weekEnd)))
             .groupBy(newFarmVisits.visitDate),
+        // Old farm = farmer visit reports this officer wrote (created_by), per spec.
         db.select({ date: farmerVisitReports.visitDate, n: sql<number>`count(*)::int` }).from(farmerVisitReports)
-            .innerJoin(farmer, eq(farmer.id, farmerVisitReports.farmerId))
-            .where(and(eq(farmerVisitReports.organizationId, scope.orgId), eq(farmer.organizationId, scope.orgId),
-                eq(farmer.officerId, officerId),
+            .where(and(eq(farmerVisitReports.organizationId, scope.orgId), eq(farmerVisitReports.createdBy, officerId),
                 gte(farmerVisitReports.visitDate, input.weekStart), lte(farmerVisitReports.visitDate, weekEnd)))
             .groupBy(farmerVisitReports.visitDate),
         db.select({

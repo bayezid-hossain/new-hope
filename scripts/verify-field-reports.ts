@@ -101,10 +101,9 @@ async function main() {
         await svc.nfvDelete(tx, scope, v.id);
         await svc.nfvDelete(tx, scope, second.id);
         console.log("wr: prefill/save upsert/list/get/delete ok");
-        // Old farm = farmer visit reports on farms of the officer.
-        const [vr] = await tx.select({ date: schema.farmerVisitReports.visitDate, orgId: schema.farmer.organizationId, officerId: schema.farmer.officerId })
-            .from(schema.farmerVisitReports).innerJoin(schema.farmer, eq(schema.farmer.id, schema.farmerVisitReports.farmerId))
-            .where(isNotNull(schema.farmer.officerId)).limit(1);
+        // Old farm = farmer visit reports written by the officer (created_by).
+        const [vr] = await tx.select({ date: schema.farmerVisitReports.visitDate, orgId: schema.farmerVisitReports.organizationId, officerId: schema.farmerVisitReports.createdBy })
+            .from(schema.farmerVisitReports).limit(1);
         if (vr) {
             const dow = new Date(`${vr.date}T00:00:00Z`).getUTCDay();
             const sat = svc.addDays(vr.date, -((dow + 1) % 7));
