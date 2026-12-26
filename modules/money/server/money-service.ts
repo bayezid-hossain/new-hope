@@ -51,13 +51,28 @@ export async function getScopedFarmer(db: any, scope: Scope, farmerId: string) {
 /** Sale type label for a sale: "<bird type> sale", default "Broiler sale". */
 const saleTypeLabel = (birdType: string | null | undefined) => `${birdType?.trim() || "Broiler"} sale`;
 
-/** Loads entries (with live sale values) for many farmers. */
-export async function loadEntries(db: any, farmerIds: string[]): Promise<Map<string, LedgerEntry[]>> {
+/** Active farmers in a scope, as a subquery (keeps big id lists out of bind parameters). */
+const scopedFarmerIds = (db: any, scope: Scope) => {
+    const conds = [eq(farmer.organizationId, scope.orgId), eq(farmer.status, "active")];
+    if (scope.officerId) conds.push(eq(farmer.officerId, scope.officerId));
+    return db.select({ id: farmer.id }).from(farmer).where(and(...conds));
+};
+
+/**
+ * Loads entries (with live sale values) for the given farmers, or for every active farmer in a scope.
+ * Sale links are joined through money_entries, so entry ids are never sent as bind parameters.
+ */
+export async function loadEntries(db: any, farmers: string[] | Scope): Promise<Map<string, LedgerEntry[]>> {
     const out = new Map<string, LedgerEntry[]>();
-    if (farmerIds.length === 0) return out;
-    const rows = await db.select().from(moneyEntries).where(inArray(moneyEntries.farmerId, farmerIds));
-    const entryIds = rows.map((r: any) => r.id);
-    const links = entryIds.length === 0 ? [] : await db
+    let entryCond;
+    if (Array.isArray(farmers)) {
+        if (farmers.length === 0) return out;
+        entryCond = inArray(moneyEntries.farmerId, farmers);
+    } else {
+        entryCond = and(eq(moneyEntries.organizationId, farmers.orgId), inArray(moneyEntries.farmerId, scopedFarmerIds(db, farmers)));
+    }
+    const rows = await db.select().from(moneyEntries).where(entryCond);
+    const links = rows.length === 0 ? [] : await db
         .select({
             entryId: moneyEntrySales.entryId,
             saleEventId: saleEvents.id,
@@ -70,11 +85,12 @@ export async function loadEntries(db: any, farmerIds: string[]): Promise<Map<str
             historyBird: cycleHistory.birdType,
         })
         .from(moneyEntrySales)
+        .innerJoin(moneyEntries, eq(moneyEntries.id, moneyEntrySales.entryId))
         .innerJoin(saleEvents, eq(saleEvents.id, moneyEntrySales.saleEventId))
         .leftJoin(saleReports, eq(saleReports.id, saleEvents.selectedReportId))
         .leftJoin(cycles, eq(cycles.id, saleEvents.cycleId))
         .leftJoin(cycleHistory, eq(cycleHistory.id, saleEvents.historyId))
-        .where(inArray(moneyEntrySales.entryId, entryIds));
+        .where(entryCond);
     const salesByEntry = new Map<string, LedgerSale[]>();
     for (const l of links) {
         const v = saleValue({ totalWeight: l.evWeight, totalAmount: l.evAmount }, l.repAmount == null ? null : { totalWeight: l.repWeight, totalAmount: l.repAmount });
@@ -149,7 +165,7 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
         id: farmer.id, name: farmer.name, code: farmer.code, location: farmer.location, officerId: farmer.officerId,
     }).from(farmer).where(and(...conds));
     const ids = farmers.map((f: any) => f.id as string);
-    const [accounts, entries, docs] = await Promise.all([loadAccounts(db, ids), loadEntries(db, ids), runningDoc(db, ids)]);
+    const [accounts, entries, docs] = await Promise.all([loadAccounts(db, ids), loadEntries(db, scope), runningDoc(db, ids)]);
 
     const priceCache = new Map<string, Promise<number | null>>();
     const priceOf = (officerId: string) => {
@@ -166,7 +182,7 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
         all.push({
             farmerId: f.id, name: f.name, code: f.code, location: f.location, officerId: f.officerId,
             opened: !!acc, balance, canAsk, runningDoc: docs.get(f.id) ?? 0,
-            entryDates: es.map((e) => e.entryDate),
+            entryDates: es.filter((e) => e.status === "active").map((e) => e.entryDate), // date filter counts active entries only
         });
     }
 
@@ -241,8 +257,12 @@ export async function farmerDetail(db: any, scope: Scope, farmerId: string) {
     };
 }
 
-/** Sales of the farmer (via active cycle or archived history). */
-function farmerSalesQuery(db: any, farmerId: string) {
+/** Sales of the farmer (via active cycle or archived history), optionally narrowed to some sale ids. */
+function farmerSalesQuery(db: any, farmerId: string, saleEventIds?: string[]) {
+    const ofFarmer = or(
+        inArray(saleEvents.cycleId, db.select({ id: cycles.id }).from(cycles).where(eq(cycles.farmerId, farmerId))),
+        inArray(saleEvents.historyId, db.select({ id: cycleHistory.id }).from(cycleHistory).where(eq(cycleHistory.farmerId, farmerId))),
+    );
     return db.select({
         saleEventId: saleEvents.id,
         saleDate: saleEvents.saleDate,
@@ -254,13 +274,17 @@ function farmerSalesQuery(db: any, farmerId: string) {
         doc: sql<number | null>`COALESCE(${cycles.doc}, ${cycleHistory.doc})`,
         cycleBird: cycles.birdType,
         historyBird: cycleHistory.birdType,
+        historyStatus: cycleHistory.status,
     })
         .from(saleEvents)
         .leftJoin(saleReports, eq(saleReports.id, saleEvents.selectedReportId))
         .leftJoin(cycles, eq(cycles.id, saleEvents.cycleId))
         .leftJoin(cycleHistory, eq(cycleHistory.id, saleEvents.historyId))
-        .where(or(eq(cycles.farmerId, farmerId), eq(cycleHistory.farmerId, farmerId)));
+        .where(saleEventIds ? and(ofFarmer, inArray(saleEvents.id, saleEventIds)) : ofFarmer);
 }
+
+/** A sale whose archived cycle was deleted can't be picked into a new entry (it may stay where it already is). */
+const inDeletedCycle = (s: { historyStatus: string | null }) => s.historyStatus === "deleted";
 
 export async function availableSales(db: any, scope: Scope, input: { farmerId: string; includeOlder?: boolean; entryId?: string }) {
     await getScopedFarmer(db, scope, input.farmerId);
@@ -281,6 +305,7 @@ export async function availableSales(db: any, scope: Scope, input: { farmerId: s
         const linked = linkOf.get(s.saleEventId);
         const inThisEntry = !!input.entryId && linked === input.entryId;
         if (linked && !inThisEntry) continue;
+        if (inDeletedCycle(s) && !inThisEntry) continue;
         const olderThanCutoff = !!account && s.saleDate < account.cutoffDate;
         if (olderThanCutoff && !input.includeOlder && !inThisEntry) continue;
         const v = saleValue({ totalWeight: s.evWeight, totalAmount: s.evAmount }, s.repAmount == null ? null : { totalWeight: s.repWeight, totalAmount: s.repAmount });
@@ -363,17 +388,22 @@ export async function updateAccount(db: any, scope: Scope, userId: string, input
     });
 }
 
-/** Adds delta to farmer.securityMoney and logs it. Atomic in SQL; skipped when delta is 0. */
-async function adjustSecurity(tx: any, farmerId: string, delta: number, userId: string, reason: string) {
-    if (delta === 0) return;
+/**
+ * Adds (add - sub) to farmer.securityMoney and logs it. add/sub are numeric strings and all maths is
+ * done in SQL numeric, so the stored value and the log stay exact. Skipped when the delta is 0.
+ */
+async function adjustSecurity(tx: any, farmerId: string, delta: { add?: string | null; sub?: string | null }, userId: string, reason: string) {
+    const d = sql`(${delta.add ?? "0"}::numeric - ${delta.sub ?? "0"}::numeric)`;
     const [row] = await tx.update(farmer)
-        .set({ securityMoney: sql`${farmer.securityMoney} + ${String(delta)}::numeric`, updatedAt: new Date() })
-        .where(eq(farmer.id, farmerId))
-        .returning({ newAmount: farmer.securityMoney });
-    const newAmount = Number(row.newAmount);
-    const round2 = (x: number) => Math.round(x * 100) / 100;
+        .set({ securityMoney: sql`${farmer.securityMoney} + ${d}`, updatedAt: new Date() })
+        .where(and(eq(farmer.id, farmerId), sql`${d} <> 0`))
+        .returning({
+            newAmount: sql<string>`${farmer.securityMoney}::text`,
+            previousAmount: sql<string>`(${farmer.securityMoney} - ${d})::text`,
+        });
+    if (!row) return; // delta 0 (or farmer gone): nothing changed, nothing to log
     await tx.insert(farmerSecurityMoneyLogs).values({
-        farmerId, previousAmount: String(round2(newAmount - delta)), newAmount: row.newAmount, changedBy: userId, reason,
+        farmerId, previousAmount: row.previousAmount, newAmount: row.newAmount, changedBy: userId, reason,
     });
 }
 
@@ -386,12 +416,17 @@ async function rememberBranch(tx: any, orgId: string, bankCode: string, name: st
     if (!hit) await tx.insert(bankBranches).values({ bankCode, name: n, organizationId: orgId });
 }
 
-/** Checks every sale belongs to the farmer and none is in another active entry. */
-async function assertSalesUsable(tx: any, farmerId: string, saleEventIds: string[], exceptEntryId?: string) {
-    const own = await farmerSalesQuery(tx, farmerId);
-    const ownIds = new Set(own.map((s: any) => s.saleEventId as string));
-    if (saleEventIds.some((id) => !ownIds.has(id))) {
+/**
+ * Checks every sale belongs to the farmer, none is in another active entry, and no newly picked sale
+ * is in a deleted cycle. `alreadyInEntry` are sales already linked to the entry being edited.
+ */
+async function assertSalesUsable(tx: any, farmerId: string, saleEventIds: string[], exceptEntryId?: string, alreadyInEntry: Set<string> = new Set()) {
+    const own = await farmerSalesQuery(tx, farmerId, saleEventIds);
+    if (own.length !== saleEventIds.length) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "A picked sale doesn't belong to this farmer" });
+    }
+    if (own.some((s: any) => inDeletedCycle(s) && !alreadyInEntry.has(s.saleEventId))) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "A picked sale is in a deleted cycle" });
     }
     const conds = [inArray(moneyEntrySales.saleEventId, saleEventIds), eq(moneyEntrySales.active, true)];
     if (exceptEntryId) conds.push(ne(moneyEntrySales.entryId, exceptEntryId));
@@ -434,7 +469,7 @@ export async function createEntry(db: any, scope: Scope, userId: string, farmerI
         } else {
             const [row] = await tx.insert(moneyEntries).values({ ...base, amount: String(input.amount), orderNo: null }).returning({ id: moneyEntries.id });
             id = row.id;
-            await adjustSecurity(tx, farmerId, input.amount, userId, "Money info entry");
+            await adjustSecurity(tx, farmerId, { add: String(input.amount) }, userId, "Money info entry");
         }
         await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
         await tx.insert(moneyEntryLogs).values({ entryId: id, kind: "Created", changedBy: userId });
@@ -469,7 +504,7 @@ export async function updateEntry(db: any, scope: Scope, userId: string, entryId
             const before = current.map((r: any) => r.saleEventId as string).sort();
             const after = [...saleIds].sort();
             if (before.join(",") !== after.join(",")) {
-                await assertSalesUsable(tx, e.farmerId, saleIds, entryId);
+                await assertSalesUsable(tx, e.farmerId, saleIds, entryId, new Set(before));
                 await tx.delete(moneyEntrySales).where(eq(moneyEntrySales.entryId, entryId));
                 await tx.insert(moneyEntrySales).values(saleIds.map((saleEventId) => ({ entryId, saleEventId, active: true })));
                 kinds.push("Sales changed");
@@ -480,7 +515,7 @@ export async function updateEntry(db: any, scope: Scope, userId: string, entryId
             const oldAmount = Number(e.amount ?? 0);
             if (input.amount !== oldAmount) {
                 set.amount = String(input.amount);
-                await adjustSecurity(tx, e.farmerId, Math.round((input.amount - oldAmount) * 100) / 100, userId, "Money info entry edited");
+                await adjustSecurity(tx, e.farmerId, { add: String(input.amount), sub: e.amount }, userId, "Money info entry edited");
                 kinds.push("Amount changed");
             }
         }
@@ -511,7 +546,7 @@ export async function revertEntry(db: any, scope: Scope, userId: string, entryId
         }).where(eq(moneyEntries.id, entryId));
         await tx.update(moneyEntrySales).set({ active: false }).where(eq(moneyEntrySales.entryId, entryId));
         if (e.purpose === "security_money") {
-            await adjustSecurity(tx, e.farmerId, -Number(e.amount ?? 0), userId, "Money info entry reverted");
+            await adjustSecurity(tx, e.farmerId, { sub: e.amount }, userId, "Money info entry reverted");
         }
         await tx.insert(moneyEntryLogs).values({ entryId, kind: "Reverted", reason: why, changedBy: userId });
         return { id: entryId, revertedAmount: amount };

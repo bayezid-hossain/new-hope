@@ -247,7 +247,7 @@ export const farmer = pgTable("farmer", {
   index("idx_farmer_officer_id").on(t.officerId),
   // Case-Insensitive UNIQUE per Officer (Partial: only active farmers)
   uniqueIndex("unique_farmer_name_per_officer_ci").on(t.organizationId, t.officerId, t.name).where(sql`status = 'active'`),
-  uniqueIndex("uq_farmer_code_per_org").on(t.organizationId, t.code).where(sql`code IS NOT NULL`),
+  uniqueIndex("uq_farmer_code_per_org").on(t.organizationId, t.code).where(sql`code IS NOT NULL AND status = 'active'`),
 ]);
 
 export const farmerSecurityMoneyLogs = pgTable("farmer_security_money_logs", {
@@ -306,7 +306,8 @@ export const moneyEntries = pgTable("money_entries", {
 export const moneyEntrySales = pgTable("money_entry_sales", {
   id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
   entryId: text("entry_id").notNull().references(() => moneyEntries.id, { onDelete: "cascade" }),
-  saleEventId: text("sale_event_id").notNull().references(() => saleEvents.id, { onDelete: "cascade" }),
+  // restrict: a sale in an entry never vanishes silently; sale-guard clears reverted links before deletes
+  saleEventId: text("sale_event_id").notNull().references(() => saleEvents.id, { onDelete: "restrict" }),
   active: boolean("active").notNull().default(true), // mirrors entry status; partial unique below
 }, (t) => [
   index("idx_money_entry_sales_entry").on(t.entryId),

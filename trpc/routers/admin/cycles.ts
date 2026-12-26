@@ -322,10 +322,13 @@ export const adminCyclesRouter = createTRPCRouter({
     deleteHistory: adminProcedure
         .input(z.object({ id: z.string() }))
         .mutation(async ({ ctx, input }) => {
-            const saleIds = (await ctx.db.select({ id: saleEvents.id }).from(saleEvents).where(eq(saleEvents.historyId, input.id))).map((r: { id: string }) => r.id);
+            // One transaction: the guard removes reverted Money info links, then the delete cascades to the sales.
             const { assertSalesNotInMoneyInfo } = await import("@/modules/money/server/sale-guard");
-            await assertSalesNotInMoneyInfo(ctx.db, saleIds);
-            await ctx.db.delete(cycleHistory).where(eq(cycleHistory.id, input.id));
+            await ctx.db.transaction(async (tx: any) => {
+                const saleIds = (await tx.select({ id: saleEvents.id }).from(saleEvents).where(eq(saleEvents.historyId, input.id))).map((r: { id: string }) => r.id);
+                await assertSalesNotInMoneyInfo(tx, saleIds);
+                await tx.delete(cycleHistory).where(eq(cycleHistory.id, input.id));
+            });
             return { success: true };
         }),
 });

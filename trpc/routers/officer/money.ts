@@ -1,5 +1,5 @@
 import * as svc from "@/modules/money/server/money-service";
-import { entryInput, listInput } from "@/modules/money/server/schemas";
+import { entryInput, listInput, moneyNumber } from "@/modules/money/server/schemas";
 import { z } from "zod";
 import { createTRPCRouter, orgProcedure } from "../../init";
 
@@ -12,9 +12,9 @@ export const officerMoneyRouter = createTRPCRouter({
     summary: orgProcedure.input(z.object({ officerId: z.string().optional().nullable() })).query(({ ctx, input }) => svc.summary(ctx.db, scopeOf(ctx, input))),
     farmer: orgProcedure.input(z.object({ farmerId: z.string() }))
         .query(({ ctx, input }) => svc.farmerDetail(ctx.db, scopeOf(ctx, input), input.farmerId)),
-    openAccount: orgProcedure.input(z.object({ farmerId: z.string(), openingBalance: z.number(), cutoffDate: z.coerce.date() }))
+    openAccount: orgProcedure.input(z.object({ farmerId: z.string(), openingBalance: moneyNumber(), cutoffDate: z.coerce.date() }))
         .mutation(({ ctx, input }) => svc.openAccount(ctx.db, scopeOf(ctx, input), ctx.user.id, input)),
-    updateAccount: orgProcedure.input(z.object({ farmerId: z.string(), openingBalance: z.number().optional(), cutoffDate: z.coerce.date().optional() }))
+    updateAccount: orgProcedure.input(z.object({ farmerId: z.string(), openingBalance: moneyNumber().optional(), cutoffDate: z.coerce.date().optional() }))
         .mutation(({ ctx, input }) => svc.updateAccount(ctx.db, scopeOf(ctx, input), ctx.user.id, input)),
     availableSales: orgProcedure.input(z.object({ farmerId: z.string(), includeOlder: z.boolean().default(false), entryId: z.string().optional() }))
         .query(({ ctx, input }) => svc.availableSales(ctx.db, scopeOf(ctx, input), input)),
