@@ -201,7 +201,7 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
         .filter((i) => !q || i.name.toLowerCase().includes(q) || (i.code ?? "").toLowerCase().includes(q))
         .filter((i) => (!from && !to) || i.entryDates.some((d) => (!from || d >= from) && (!to || d <= to)))
         .filter((i) => filter === "all" || (filter === "collect" ? i.balance > 0 : i.balance < 0))
-        .sort((a, b) => b.balance - a.balance || a.name.localeCompare(b.name))
+        .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
         .map(({ entryDates: _drop, ...rest }) => rest);
 
     return { items, toCollect, advance };
@@ -213,7 +213,7 @@ export async function summary(db: any, scope: Scope) {
     return {
         total: r.toCollect.total,
         count: r.toCollect.count,
-        top: r.items.slice(0, 3).map((i) => ({ farmerId: i.farmerId, name: i.name, code: i.code, balance: i.balance })),
+        top: [...r.items].sort((a, b) => b.balance - a.balance).slice(0, 3).map((i) => ({ farmerId: i.farmerId, name: i.name, code: i.code, balance: i.balance })),
         advance: r.advance,
     };
 }
