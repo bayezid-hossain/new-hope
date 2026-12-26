@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { eq, inArray, or } from "drizzle-orm";
 import { db } from "../db";
-import { cycleHistory, cycleLogs, cycles, docOrderItems, farmer, farmerSecurityMoneyLogs, feedOrderItems, feedOrders, saleEvents, saleOrderItems, saleReports, stockLogs, user } from "../db/schema";
+import { cycleHistory, cycleLogs, cycles, docOrderItems, farmer, farmerSecurityMoneyLogs, feedOrderItems, feedOrders, moneyEntries, moneyEntrySales, saleEvents, saleOrderItems, saleReports, stockLogs, user } from "../db/schema";
 
 async function main() {
     const email = process.argv[2];
@@ -52,6 +52,11 @@ async function main() {
 
         // 4. Perform Deletion (Order matters due to foreign keys)
 
+        // Money entries cascade from farmer, but their sale links must go first (RESTRICT on sale_events)
+        console.log("  - Deleting money entry sale links...");
+        const farmerEntries = db.select({ id: moneyEntries.id }).from(moneyEntries).where(inArray(moneyEntries.farmerId, farmerIds));
+        await db.delete(moneyEntrySales).where(inArray(moneyEntrySales.entryId, farmerEntries));
+
         // Delete Sale Reports -> Sale Events
         if (activeCycleIds.length > 0 || historyIds.length > 0) {
             const allSaleEvents = await db.select({ id: saleEvents.id }).from(saleEvents).where(
@@ -63,6 +68,8 @@ async function main() {
             const saleEventIds = allSaleEvents.map(se => se.id);
             if (saleEventIds.length > 0) {
                 console.log(`  - Deleting ${saleEventIds.length} sale reports and events...`);
+                // Money info links reference sale_events with RESTRICT; clear them first (admin wipe, so no guard)
+                await db.delete(moneyEntrySales).where(inArray(moneyEntrySales.saleEventId, saleEventIds));
                 await db.delete(saleReports).where(inArray(saleReports.saleEventId, saleEventIds));
                 await db.delete(saleEvents).where(inArray(saleEvents.id, saleEventIds));
             }
