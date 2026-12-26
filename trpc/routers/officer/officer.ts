@@ -7,6 +7,7 @@ import { officerCyclesRouter } from "./cycles";
 import { docOrdersRouter } from "./doc-orders";
 import { officerFarmersRouter } from "./farmers";
 import { officerFarmerVisitsRouter } from "./farmer-visits";
+import { officerNewFarmVisitsRouter, officerWeeklyReportsRouter } from "./field-reports";
 import { officerMoneyRouter } from "./money";
 import { feedOrdersRouter } from "./feed-orders";
 import { officerReportsRouter } from "./monthly-doc-placement-report";
@@ -21,6 +22,8 @@ export const officerRouter = createTRPCRouter({
     farmers: officerFarmersRouter,
     farmerVisits: officerFarmerVisitsRouter,
     money: officerMoneyRouter,
+    newFarmVisits: officerNewFarmVisitsRouter,
+    weeklyReports: officerWeeklyReportsRouter,
     feedOrders: feedOrdersRouter,
     docOrders: docOrdersRouter,
     saleOrders: saleOrdersRouter,

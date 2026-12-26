@@ -871,3 +871,46 @@ export const saleOrderItemRelations = relations(saleOrderItems, ({ one }) => ({
   order: one(saleOrders, { fields: [saleOrderItems.saleOrderId], references: [saleOrders.id] }),
   farmer: one(farmer, { fields: [saleOrderItems.farmerId], references: [farmer.id] }),
 }));
+
+// =========================================================
+// FIELD REPORTS: new farm (prospect) visits + weekly reports
+// =========================================================
+
+// A visit to a farm that is not in the app. Never creates a farmer.
+export const newFarmVisits = pgTable("new_farm_visits", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  officerId: text("officer_id").notNull().references(() => user.id),
+  visitDate: date("visit_date", { mode: "string" }).notNull(),
+  location: text("location").notNull(),
+  farmerName: text("farmer_name").notNull(),
+  cap: integer("cap"),
+  feed: text("feed").notNull().default(""),
+  doc: text("doc").notNull().default(""),
+  company: text("company").notNull().default(""),
+  note: text("note").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_new_farm_visits_org_officer_date").on(t.organizationId, t.officerId, t.visitDate),
+]);
+
+export type WeeklyReportDay = { date: string; newFarm: number; oldFarm: number };
+
+// Saturday..Thursday report. Saving the same week again updates it (unique officer + week_start).
+export const weeklyReports = pgTable("weekly_reports", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  officerId: text("officer_id").notNull().references(() => user.id),
+  weekStart: date("week_start", { mode: "string" }).notNull(),
+  weekEnd: date("week_end", { mode: "string" }).notNull(),
+  days: jsonb("days").$type<WeeklyReportDay[]>().notNull(),
+  feedCondition: text("feed_condition").notNull(),
+  marketCondition: text("market_condition").notNull(),
+  docPlan: text("doc_plan").notNull(),
+  remarks: text("remarks").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  unique("uq_weekly_reports_officer_week").on(t.officerId, t.weekStart),
+]);
