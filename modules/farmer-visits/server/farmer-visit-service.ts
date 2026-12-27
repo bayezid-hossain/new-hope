@@ -3,13 +3,13 @@ import { updateCycleFeed } from "@/modules/cycles/server/services/feed-service";
 import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
 import { calcAvgFcr, calcLiveBirds, clampStdDay, sumFeed, validateVisitDate } from "../lib/calc";
+import type { Scope } from "../lib/scope";
 import type { ListInput, SaveInput } from "./schemas";
 
 // db and tx are both passed as `any` elsewhere in the codebase (see cycle-service.ts).
 type Db = any;
 
-// Officers are limited to their own farmers, management sees the whole org.
-export type Scope = { orgId: string; officerId?: string };
+export type { Scope } from "../lib/scope";
 
 const scopeFilter = (scope: Scope) =>
     and(

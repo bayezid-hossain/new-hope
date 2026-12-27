@@ -40,6 +40,8 @@ export const listInputSchema = z.object({
     dateTo: isoDate.optional(),
     // Matches a report's cycle_id OR history_id (reports move to history when a cycle ends).
     cycleRef: z.string().optional(),
+    // Management only: narrows the list to one officer's farmers. The officer router ignores it.
+    officerId: z.string().optional(),
     sort: z.enum(["date", "farmer"]).default("date"),
     order: z.enum(["asc", "desc"]).default("desc"),
     cursor: z.number().int().min(1).default(1), // page number

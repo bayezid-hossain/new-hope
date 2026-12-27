@@ -15,7 +15,7 @@ import { VOICE_CAPS, WHISPER_MODELS, checkAudio, resolveLang, sniffAudio, transc
 import { INFOGRAPHIC_ICONS, LAYOUT_SCHEMAS, clipText, infographicSchema, infographicSchemaFor, infographicUser, normalizeIcon } from "../lib/ai/infographic";
 import { infographicSystem } from "../lib/ai/presentation-prompts";
 import { beautifySystem, beautifyUser } from "../lib/ai/presentation-prompts";
-import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, keepsFacts, namesIn, prepareBeautify } from "../lib/ai/beautify";
+import { BEAUTIFY_ICON_LIST, beautifyOutSchema, beautifySlideSchema, finishBeautify, finishKeySentence, finishRedesign, headingFrom, keepsFacts, lightEdit, namesIn, prepareBeautify } from "../lib/ai/beautify";
 import Groq from "groq-sdk";
 
 (async () => {
@@ -860,15 +860,146 @@ import Groq from "groq-sdk";
         assert.deepEqual(out2.actions.map((a) => a.type), ["emphasize", "shorten"]);
         assert.deepEqual((out2.actions[0] as any).words, ["FCR 1.46"]);
         assert.ok((out2.actions[1] as any).text.length < body.length);
-        assert.deepEqual(finishBeautify({ actions: [] }, p), { actions: [] });
+        assert.deepEqual(finishBeautify({ actions: [] }, p), { actions: [], textCap: 600 });
 
-        // budget: too large is refused before a use (40 elements x 300 chars)
+        // numbered lists: bullets may drop the list numbers (1. 2. ...), not the other numbers
+        const lines = (...l: string[]) => l.join("\n");
+        const targets = lines("1. Keep mortality under 5%", "2. Achieve FCR under 1.55", "3. Ensure 100% farmer brooding training.");
+        assert.ok(keepsFacts(targets, lines("Keep mortality under 5%", "Achieve FCR under 1.55", "Ensure 100% farmer brooding training")), "list numbers are not facts");
+        assert.ok(!keepsFacts(targets, lines("Keep mortality low", "Achieve FCR under 1.55", "Ensure 100% farmer brooding training")), "5% still a fact");
+        // line labels kept, no made-up placeholders
+        const months = lines("January: Gumboro", "February: ", "March: Cold stress");
+        assert.ok(!keepsFacts(months, lines("January: Gumboro", "March: Cold stress")), "a month label dropped");
+        assert.ok(!keepsFacts(months, lines("January: Gumboro", "February: (issue)", "March: Cold stress")), "placeholder made up");
+        assert.ok(keepsFacts(months, lines("January: Gumboro", "February: none", "March: Cold stress")));
+        assert.ok(keepsFacts("Placed 4000 against a target of 4200", "Placed 4000 (target 4200)"), "a bracket with a number is not a placeholder");
+        const tp = prepareBeautify(beautifySlideSchema.parse({ type: "text", layout: "text", variants: ["text", "textCard"], elements: [{ id: "b", kind: "text", role: "body", x: 64, y: 140, w: 1152, h: 540, text: targets }] }), beautifyUser);
+        const tb = finishBeautify({ actions: [{ type: "bullets", elementId: "b", items: ["Keep mortality under 5%", "Achieve FCR under 1.55", "Ensure 100% farmer brooding training"] }, { type: "layout", variant: "textCard" }] }, tp);
+        assert.deepEqual(tb.actions.map((a) => a.type), ["bullets", "layout"], "numbered list to bullets kept");
+        const mp = prepareBeautify(beautifySlideSchema.parse({ type: "text", variants: [], elements: [{ id: "b", kind: "text", x: 0, y: 0, w: 10, h: 10, text: months }] }), beautifyUser);
+        assert.deepEqual(finishBeautify({ actions: [{ type: "bullets", elementId: "b", items: ["January: (issue)", "February: (issue)"] }] }, mp).actions, [], "the made-up month bullets of a live reply are dropped");
+
+        // budget: a slide over it with 600-char texts is tried with 300; still too large is refused before a use
+        const mid = beautifySlideSchema.parse({ type: "text", elements: Array.from({ length: 16 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 10, h: 10, text: "word ".repeat(200) })) });
+        assert.equal(mid.elements[0].text!.length, 600); // long text cut to the 600-char excerpt
+        const midP = prepareBeautify(mid, beautifyUser);
+        assert.equal(midP.textCap, 300);
+        assert.equal(midP.byId.get("e0")!.text!.length, 300, "grounding uses what the model read");
+        assert.equal(prepareBeautify(slide, beautifyUser).textCap, 600);
         const big = beautifySlideSchema.parse({ type: "text", elements: Array.from({ length: 40 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 10, h: 10, text: "word ".repeat(80) })) });
-        assert.equal(big.elements[0].text!.length, 300); // long text cut to the 300-char excerpt
         assert.throws(() => prepareBeautify(big, beautifyUser), (e: any) => e?.message === "AI_TOO_LARGE" && e.code === "BAD_REQUEST");
         assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: Array.from({ length: 41 }, (_, i) => ({ id: `e${i}`, kind: "text", x: 0, y: 0, w: 1, h: 1 })) }).success);
 
-        // live smoke (no DB): npx tsx scripts/verify-ai-presentation.ts --live
+        // list slides: a redesign (icon, heading from the item, light copy-edit) checked item by item
+        const goals = [
+            "Search and develop new farmers to expand the business.", "Motivate farmers to do business with us.",
+            "Ensure proper biosecurity in every farms.", "Visit every farm regularly and collect data.",
+            "Increase feed sale by 20% from last year.", "Reduce mortality under 5%.", "Full fill my Every Month Target. Call 01712345678",
+        ];
+        const listSlide = beautifySlideSchema.parse({
+            type: "custom", layout: "imported", variants: [],
+            elements: [{ id: "t", kind: "text", x: 80, y: 30, w: 900, h: 70, text: "Continue……" }, ...goals.map((g, i) => ({ id: `g${i}`, kind: "text", x: 228, y: 138 + i * 80, w: 830, h: 50, text: `${i + 1}.${g}` }))],
+            list: goals,
+        });
+        const lp = prepareBeautify(listSlide, beautifyUser);
+        assert.deepEqual(lp.list, goals);
+        assert.match(lp.user, /"list":\["Search and develop/);
+        assert.match(lp.user, /"redesign"/, "the prompt asks for a redesign");
+        assert.doesNotMatch(lp.user, /01712345678/, "phone masked in the list too");
+        assert.doesNotMatch(prepareBeautify(slide, beautifyUser).user, /"redesign"/, "no list: no redesign asked");
+        assert.match(beautifySystem("en", BEAUTIFY_ICON_LIST), /redesign/);
+        assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: [], list: Array.from({ length: 9 }, () => "x") }).success, "at most 8 items");
+        // a fake model reply (JSON as Groq returns it)
+        const modelReply = beautifyOutSchema.parse(JSON.parse(JSON.stringify({
+            actions: [],
+            redesign: {
+                layout: "grid",
+                items: [
+                    { icon: "users", heading: "Develop new farmers", text: "Search and develop new farmers to expand the business." },
+                    { icon: "people", heading: "Motivate farmers", text: "2. Motivate farmers to do business with us." },      // alias icon, list number
+                    { icon: "shield-check", heading: "Farm biosecurity", text: "Ensure proper biosecurity on every farm." },
+                    { icon: "truck", heading: "Excellent profit growth", text: "Visit every farm regularly and collect data." }, // heading not from the item
+                    { icon: "trending-up", heading: "Grow feed sale", text: "Increase feed sale by 25% from last year." },   // number changed
+                    { icon: "alert-triangle", heading: "Low mortality", text: "Keep mortality really low, under 5%, in every shed of every farm this year." }, // a rewrite
+                    { icon: "check-circle", heading: "Monthly target", text: "Fulfil my every month target. Call [P1]" },
+                ],
+            },
+        })));
+        const lr = finishBeautify(modelReply, lp);
+        assert.deepEqual(lr.actions, []);
+        assert.equal(lr.redesign!.layout, "grid");
+        const its = lr.redesign!.items;
+        assert.equal(its.length, 7);
+        assert.equal(its[0].heading, "Develop new farmers");
+        assert.equal(its[1].text, "Motivate farmers to do business with us.", "list number stripped");
+        assert.ok(INFOGRAPHIC_ICONS.includes(its[1].icon as any), "icon mapped onto the list");
+        assert.equal(its[2].text, "Ensure proper biosecurity on every farm.", "typo fix kept");
+        assert.equal(its[3].heading, "", "a heading not from the item is refused");
+        assert.equal(its[4].text, "", "a changed number is refused");
+        assert.equal(its[4].heading, "Grow feed sale");
+        assert.equal(its[5].text, "", "a rewrite is refused");
+        assert.equal(its[6].text, "Fulfil my every month target. Call 01712345678", "capitals fixed, phone restored");
+        // fewer items, garbage, no list
+        assert.deepEqual(finishBeautify(beautifyOutSchema.parse({ actions: [], redesign: { items: [{ heading: "Search farmers", text: 5 }] } }), lp).redesign!.items.slice(0, 2).map((i) => [i.heading, i.text]), [["Search farmers", ""], ["", ""]]);
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], redesign: "nope" }), lp).redesign, undefined);
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [] }), lp).redesign, undefined, "an old-style reply: no redesign");
+        // sent as an action instead (a live reply did): taken all the same, not counted as an action
+        const asAction = finishBeautify(beautifyOutSchema.parse({ actions: [{ type: "redesign", layout: "steps", items: [{ icon: "users", heading: "New farmers", text: goals[0] }] }] }), lp);
+        assert.deepEqual(asAction.actions, []);
+        assert.equal(asAction.redesign!.layout, "steps");
+        assert.equal(asAction.redesign!.items[0].heading, "New farmers");
+        assert.equal(finishRedesign({ items: [{ heading: "x" }] }, p), undefined, "a slide without a list gets none");
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], redesign: { layout: "spiral", items: [{}] } }), lp).redesign!.layout, undefined);
+        // the checks
+        assert.ok(keepsFacts("Full fill my Every Month Target.", "Fulfil my every month target.", { anyCase: true }));
+        assert.ok(!keepsFacts("Full fill my Every Month Target.", "Fulfil my every month target."), "names keep their capitals by default");
+        assert.ok(lightEdit("Ensure proper biosecurity in every farms.", "Ensure proper biosecurity on every farm."));
+        assert.ok(!lightEdit("Reduce mortality under 5%.", "Bring the death rate of birds down below 5% across all farms."));
+        assert.ok(headingFrom("Increase feed sale by 20% from last year.", "Feed sale +20%"));
+        assert.ok(!headingFrom("Increase feed sale by 20% from last year.", "Feed sale 25%"));
+        assert.ok(!headingFrom("Visit every farm regularly.", "Excellent profit growth"));
+
+        // paragraph slides: one key sentence, verbatim, from the sentences the app sent
+        const sentences = [
+            "This year our team worked with 42 farmers across Gazipur.",
+            "Feed sale increased by 18% compared to last year, the best result in five years.",
+            "Mortality stayed under 4% even in the hot months of May and June.",
+            "Next year we plan to reach 60 farmers. Call 01712345678 for details.",
+        ];
+        const paraSlide = beautifySlideSchema.parse({
+            type: "custom", layout: "imported", variants: [],
+            elements: [{ id: "t", kind: "text", x: 80, y: 30, w: 900, h: 70, text: "Overview" }, { id: "b", kind: "text", x: 80, y: 140, w: 1100, h: 500, text: sentences.join(" ") }],
+            sentences,
+        });
+        const pp2 = prepareBeautify(paraSlide, beautifyUser);
+        assert.deepEqual(pp2.sentences, sentences);
+        assert.match(pp2.user, /"keySentence"/, "the prompt asks for a key sentence");
+        assert.match(pp2.user, /"sentences":\["This year our team/);
+        assert.doesNotMatch(pp2.user, /01712345678/, "phone masked in the sentences too");
+        assert.doesNotMatch(lp.user, /"keySentence"/, "a list slide: no key sentence asked");
+        assert.doesNotMatch(prepareBeautify(slide, beautifyUser).user, /"keySentence"/, "no sentences: no key sentence asked");
+        assert.match(beautifySystem("en", BEAUTIFY_ICON_LIST), /keySentence/);
+        // a fake model reply (JSON as Groq returns it): spacing / final stop differences are fine, the app's copy comes back
+        const keyReply = beautifyOutSchema.parse(JSON.parse(JSON.stringify({ actions: [{ type: "layout", variant: "nope" }], keySentence: "  Feed sale increased by 18% compared to last year,  the best result in five years" })));
+        const kr = finishBeautify(keyReply, pp2);
+        assert.equal(kr.keySentence, sentences[1], "verbatim sentence accepted, returned as sent");
+        assert.deepEqual(kr.actions, []);
+        // reworded, a changed number, merged sentences, made up, not a string: refused
+        for (const bad of ["Feed sales grew 18% compared to last year, the best result in five years.", "Feed sale increased by 20% compared to last year, the best result in five years.",
+            `${sentences[0]} ${sentences[1]}`, "Our team is the best in Bangladesh.", 2, { text: sentences[1] }, ""]) {
+            assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], keySentence: bad }), pp2).keySentence, undefined, `refused: ${JSON.stringify(bad)}`);
+        }
+        // masked phone restored before the check
+        assert.equal(finishKeySentence("Next year we plan to reach 60 farmers. Call [P1] for details.", pp2), sentences[3]);
+        // sent as an action instead: taken all the same
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [{ type: "keySentence", text: sentences[2] }] }), pp2).keySentence, sentences[2]);
+        // no sentences sent (an older app): never a key sentence, the old reply shape still works
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [], keySentence: sentences[1] }), p).keySentence, undefined);
+        assert.equal(finishBeautify(beautifyOutSchema.parse({ actions: [] }), pp2).keySentence, undefined);
+        assert.ok(!beautifySlideSchema.safeParse({ type: "text", elements: [], sentences: Array.from({ length: 13 }, () => "x") }).success, "at most 12 sentences");
+        assert.equal(beautifySlideSchema.parse({ type: "text", elements: [], sentences: ["y".repeat(500)] }).sentences![0].length, 240, "long sentence cut");
+
+        // live smoke (no DB): npx tsx scripts/verify-ai-presentation.ts --live [--list]
         if (process.argv.includes("--live")) {
             require("dotenv/config");
             const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
@@ -880,13 +1011,17 @@ import Groq from "groq-sdk";
                     { id: "n", kind: "text", role: "body", x: 48, y: 616, w: 1184, h: 72, text: "Feed sale rose from 120 Ton in January to 397 Ton in November, the best month of the year." },
                 ],
             });
-            for (const [name, s] of [["text slide", slide], ["chart slide", chartSlide]] as const) {
+            // --list: only the list slide (one call)
+            const live = ([["text slide", slide], ["chart slide", chartSlide], ["list slide", listSlide], ["paragraph slide", paraSlide]] as const).filter(([n]) => !process.argv.includes("--list") || n === "list slide");
+            for (const [name, s] of live) {
                 const pp = prepareBeautify(s, beautifyUser);
                 const t0 = Date.now();
                 const reply = await callGroqJSON(groq, [{ role: "system", content: beautifySystem("en", BEAUTIFY_ICON_LIST) }, { role: "user", content: pp.user }], beautifyOutSchema, { maxTokens: 1500 });
                 const done = finishBeautify(reply, pp);
                 console.log(`live beautify (${name}, ${Date.now() - t0} ms): model ${reply.actions.length} actions, kept ${done.actions.length}`);
                 console.log(JSON.stringify(done.actions, null, 1));
+                if (done.redesign) console.log(JSON.stringify(done.redesign, null, 1));
+                if (pp.sentences) console.log(`key sentence: model ${JSON.stringify(reply.keySentence)} -> kept ${JSON.stringify(done.keySentence)}`);
             }
         }
     }

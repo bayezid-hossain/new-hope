@@ -73,9 +73,13 @@ export function beautifySystem(lang: Lang, icons: string): string {
         "You are a presentation designer polishing one slide of a poultry contract-farming officer's monthly review deck (16:9; rects are [x, y, w, h] on a 1280 x 720 canvas unless size says otherwise).",
         "Good slides: one clear message; short text (a paragraph over about 35 words is too long: shorten it, or make 3-5 bullets when it lists several facts or steps); the key figure or word stands out; trends over months as a line chart, comparisons between items as a bar chart; related text grouped on a card; an icon only next to a short text block (one or two lines) where it helps the eye.",
         "Never change, round, add or drop a number, a name (farm, person, company, place), a unit (Pcs, Ton, BDT, %, kg) or a term like DOC, FCR, CP, ACI. Copy them exactly. Keep tokens like [P1] exactly (they stand for phone numbers).",
+        "Bullets from a numbered list may leave out the list numbers (1., 2.) but keep every other number. Bullets cover every line of the text; keep line labels such as \"January:\" at the start of their bullet. Never write placeholders such as (issue) or [name].",
+        "A text slide (one title and one body) shown in its first, plain layout looks better in another of its variants (a card, or the title on the left): include a layout action for it.",
         "Keep each text in its own language; do not translate." + (lang === "bn" ? " The officer works in Bangla (বাংলা)." : ""),
         "Leave locked elements, images, tables and the logo alone (only text and chart elements take actions; a layout applies to the whole slide).",
         "Return at most 6 actions, the most useful first; fewer when the slide is already good, and none ([]) when nothing helps.",
+        "When the slide has a \"list\" (its list items), the app rebuilds it as an infographic of numbered cards: return \"redesign\" with one entry per list item, in the same order. Heading: 2-4 words taken from that item (e.g. \"Motivate farmers\"). Text: the item itself with only obvious spelling, spacing and punctuation fixed (\"Full fill\" -> \"Fulfil\", \"every farms\" -> \"every farm\", \"target .\" -> \"target.\"); same words and meaning, every number and name kept, nothing added; no list number. Icon: the one that matches the item. Layout: \"grid\" (icon cards) for goals, tasks or points; \"steps\" for an ordered process of up to 5 items; \"timeline\" for dated or monthly items (up to 6). Actions may then be [].",
+        "When the slide has \"sentences\" (a paragraph slide), the app can show one of them as a large quote: return \"keySentence\" with the ONE most important sentence (the main message, a target or a key number), copied exactly, character for character, from \"sentences\". Never shorten, merge, reword or translate it.",
         `Icons: ${icons}.`,
         "Reply with JSON only, exactly in the requested shape.",
     ].join("\n");
@@ -83,7 +87,11 @@ export function beautifySystem(lang: Lang, icons: string): string {
 
 export const beautifyUser = (slide: unknown) =>
     [
-        'Shape: {"actions":[ ... ]} where each action is one of:',
+        (slide as { list?: unknown[] } | null)?.list?.length
+            ? 'Shape: {"actions":[ ... ],"redesign":{ ... }} ("redesign" is a top-level key next to "actions", not an action) where each action is one of:'
+            : (slide as { sentences?: unknown[] } | null)?.sentences?.length
+                ? 'Shape: {"actions":[ ... ],"keySentence":string} ("keySentence" is a top-level key next to "actions", not an action) where each action is one of:'
+                : 'Shape: {"actions":[ ... ]} where each action is one of:',
         '{"type":"layout","variant":<one of the slide\'s "variants", not the current "layout">}',
         '{"type":"emphasize","elementId":string,"words":[1-3 words or short phrases copied exactly from that text, e.g. the key number]}',
         '{"type":"shorten","elementId":string,"text":<the same message, shorter, every number and name kept>}',
@@ -92,5 +100,11 @@ export const beautifyUser = (slide: unknown) =>
         '{"type":"icon","elementId":string,"icon":<one icon name from the list>}',
         '{"type":"card","elementId":string}',
         "Use shorten or bullets on an element, not both.",
+        ...((slide as { list?: unknown[] } | null)?.list?.length
+            ? ['The slide has a "list": also return "redesign":{"layout":"grid"|"steps"|"timeline","items":[one per list item, same order: {"icon":<icon name>,"heading":<2-4 words from the item>,"text":<the item copy-edited: correct its spelling, grammar and spacing mistakes (e.g. "Full fill my Every Month Target" -> "Fulfil my every month target", "in every farms" -> "on every farm"); keep its words, numbers and names>}]}.']
+            : []),
+        ...((slide as { sentences?: unknown[] } | null)?.sentences?.length
+            ? ['The slide has "sentences": also return "keySentence": the one most important sentence, copied exactly from "sentences" (same words, numbers and punctuation).']
+            : []),
         `Slide: ${JSON.stringify(slide)}`,
     ].join("\n");
