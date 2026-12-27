@@ -20,7 +20,7 @@ async function main() {
     assert.ok(org, "demo org missing");
     const mgmt: svc.Scope = { orgId: org.id, officerId: null };
     const dec = await svc.wrList(db as any, mgmt, { weekFrom: "2026-12-01", weekTo: "2026-12-31" });
-    assert.ok(dec.some((r) => String(r.weekStart).slice(0, 10) === "2026-12-19"), "Dec range should include 2026-12-19");
+    assert.ok(dec.some((r: { weekStart: unknown }) => String(r.weekStart).slice(0, 10) === "2026-12-19"), "Dec range should include 2026-12-19");
     const nov = await svc.wrList(db as any, mgmt, { weekFrom: "2026-11-01", weekTo: "2026-11-30" });
     assert.equal(nov.length, 0);
     const all = await svc.wrList(db as any, mgmt, {});
