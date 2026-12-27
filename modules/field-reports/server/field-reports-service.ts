@@ -159,11 +159,16 @@ const wrScopeCond = (scope: Scope) => and(
     scope.officerId ? eq(weeklyReports.officerId, scope.officerId) : undefined,
 );
 
-/** Reports in scope, newest week first; weekStart narrows to that one week (management: every officer's report for it). */
-export async function wrList(db: Db, scope: Scope, input: { weekStart?: string | null } = {}) {
+/** Reports in scope, newest week first. weekStart = one week; weekFrom/weekTo = inclusive range of weekStart. */
+export async function wrList(db: Db, scope: Scope, input: { weekStart?: string | null; weekFrom?: string | null; weekTo?: string | null } = {}) {
     const rows = await db.select(wrSelect).from(weeklyReports)
         .leftJoin(user, eq(user.id, weeklyReports.officerId))
-        .where(and(wrScopeCond(scope), input.weekStart ? eq(weeklyReports.weekStart, input.weekStart) : undefined))
+        .where(and(
+            wrScopeCond(scope),
+            input.weekStart ? eq(weeklyReports.weekStart, input.weekStart) : undefined,
+            input.weekFrom ? gte(weeklyReports.weekStart, input.weekFrom) : undefined,
+            input.weekTo ? lte(weeklyReports.weekStart, input.weekTo) : undefined,
+        ))
         .orderBy(desc(weeklyReports.weekStart), desc(weeklyReports.updatedAt));
     return rows.map(withTotals);
 }

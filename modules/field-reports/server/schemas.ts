@@ -47,4 +47,9 @@ export const wrSaveInput = z.object({
 export type WrSaveInput = z.output<typeof wrSaveInput>;
 
 export const wrPrefillInput = z.object({ weekStart: ymd() });
-export const wrListInput = z.object({ officerId: z.string().optional().nullable(), weekStart: ymd().optional().nullable() });
+export const wrListInput = z.object({
+    officerId: z.string().optional().nullable(),
+    weekStart: ymd().optional().nullable(),
+    weekFrom: ymd().optional().nullable(),
+    weekTo: ymd().optional().nullable(),
+});
