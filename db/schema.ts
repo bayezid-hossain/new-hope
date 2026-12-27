@@ -223,6 +223,7 @@ export const farmer = pgTable("farmer", {
   name: text("name").notNull(),
   location: text("location"), // Optional - farm location/address
   mobile: text("mobile"),     // Optional - farmer's mobile number
+  code: text("code"),         // Optional - official farmer code; unique per org when set
 
   organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
   mainStock: real("main_stock").notNull(),
@@ -246,6 +247,7 @@ export const farmer = pgTable("farmer", {
   index("idx_farmer_officer_id").on(t.officerId),
   // Case-Insensitive UNIQUE per Officer (Partial: only active farmers)
   uniqueIndex("unique_farmer_name_per_officer_ci").on(t.organizationId, t.officerId, t.name).where(sql`status = 'active'`),
+  uniqueIndex("uq_farmer_code_per_org").on(t.organizationId, t.code).where(sql`code IS NOT NULL AND status = 'active'`),
 ]);
 
 export const farmerSecurityMoneyLogs = pgTable("farmer_security_money_logs", {
@@ -261,6 +263,95 @@ export const farmerSecurityMoneyLogs = pgTable("farmer_security_money_logs", {
 }, (t) => [
   index("idx_security_logs_farmer_id").on(t.farmerId),
 ]);
+
+// =========================================================
+// MONEY INFO (per-farmer ledger: broiler sales +, security money −)
+// =========================================================
+export const moneyAccounts = pgTable("money_accounts", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  farmerId: text("farmer_id").notNull().unique().references(() => farmer.id, { onDelete: "cascade" }),
+  openingBalance: decimal("opening_balance").notNull().default("0"),
+  cutoffDate: timestamp("cutoff_date", { withTimezone: true }).notNull(),
+  createdBy: text("created_by").notNull().references(() => user.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const moneyEntries = pgTable("money_entries", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  officerId: text("officer_id").notNull().references(() => user.id),
+  farmerId: text("farmer_id").notNull().references(() => farmer.id, { onDelete: "cascade" }),
+  purpose: text("purpose").$type<"broiler_sale" | "security_money">().notNull(),
+  entryDate: timestamp("entry_date", { withTimezone: true }).notNull(),
+  amount: decimal("amount"),                 // security_money only; broiler_sale is computed from its sales
+  bankCode: text("bank_code").notNull(),
+  fromBankCode: text("from_bank_code"),
+  bankNote: text("bank_note").$type<"NPSB" | "BFTN" | "EFTN" | "RTGS">(),
+  bankCharge: decimal("bank_charge"),
+  branchName: text("branch_name"),
+  orderNo: text("order_no"),
+  note: text("note"),
+  status: text("status").$type<"active" | "reverted">().notNull().default("active"),
+  revertReason: text("revert_reason"),
+  revertedAmount: decimal("reverted_amount"),
+  createdBy: text("created_by").notNull().references(() => user.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_money_entries_farmer").on(t.farmerId),
+  index("idx_money_entries_org_officer").on(t.organizationId, t.officerId),
+]);
+
+export const moneyEntrySales = pgTable("money_entry_sales", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  entryId: text("entry_id").notNull().references(() => moneyEntries.id, { onDelete: "cascade" }),
+  // restrict: a sale in an entry never vanishes silently; sale-guard clears reverted links before deletes
+  saleEventId: text("sale_event_id").notNull().references(() => saleEvents.id, { onDelete: "restrict" }),
+  active: boolean("active").notNull().default(true), // mirrors entry status; partial unique below
+}, (t) => [
+  index("idx_money_entry_sales_entry").on(t.entryId),
+  uniqueIndex("uq_money_entry_sales_active_sale").on(t.saleEventId).where(sql`active = true`),
+]);
+
+export const moneyEntryLogs = pgTable("money_entry_logs", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  entryId: text("entry_id").notNull().references(() => moneyEntries.id, { onDelete: "cascade" }),
+  kind: text("kind").notNull(), // "Created" | "Sales changed" | "Date changed" | "Bank changed" | "Amount changed" | "Order no changed" | "Note changed" | "Reverted"
+  reason: text("reason"),
+  changedBy: text("changed_by").notNull().references(() => user.id),
+  changedAt: timestamp("changed_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [index("idx_money_entry_logs_entry").on(t.entryId)]);
+
+export const moneyAccountLogs = pgTable("money_account_logs", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  farmerId: text("farmer_id").notNull().references(() => farmer.id, { onDelete: "cascade" }),
+  kind: text("kind").notNull(), // "Opened" | "Opening balance changed" | "Cutoff date changed"
+  changedBy: text("changed_by").notNull().references(() => user.id),
+  changedAt: timestamp("changed_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [index("idx_money_account_logs_farmer").on(t.farmerId)]);
+
+export const bankBranches = pgTable("bank_branches", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  bankCode: text("bank_code").notNull(),
+  name: text("name").notNull(),
+  routingNo: text("routing_no"),
+  organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }), // null = seeded
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [index("idx_bank_branches_bank_name").on(t.bankCode, t.name)]);
+
+export const moneyEntriesRelations = relations(moneyEntries, ({ many, one }) => ({
+  sales: many(moneyEntrySales),
+  logs: many(moneyEntryLogs),
+  farmer: one(farmer, { fields: [moneyEntries.farmerId], references: [farmer.id] }),
+}));
+export const moneyEntrySalesRelations = relations(moneyEntrySales, ({ one }) => ({
+  entry: one(moneyEntries, { fields: [moneyEntrySales.entryId], references: [moneyEntries.id] }),
+  saleEvent: one(saleEvents, { fields: [moneyEntrySales.saleEventId], references: [saleEvents.id] }),
+}));
+export const moneyEntryLogsRelations = relations(moneyEntryLogs, ({ one }) => ({
+  entry: one(moneyEntries, { fields: [moneyEntryLogs.entryId], references: [moneyEntries.id] }),
+}));
 
 export const cycles = pgTable("cycles", {
   id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
@@ -780,3 +871,46 @@ export const saleOrderItemRelations = relations(saleOrderItems, ({ one }) => ({
   order: one(saleOrders, { fields: [saleOrderItems.saleOrderId], references: [saleOrders.id] }),
   farmer: one(farmer, { fields: [saleOrderItems.farmerId], references: [farmer.id] }),
 }));
+
+// =========================================================
+// FIELD REPORTS: new farm (prospect) visits + weekly reports
+// =========================================================
+
+// A visit to a farm that is not in the app. Never creates a farmer.
+export const newFarmVisits = pgTable("new_farm_visits", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  officerId: text("officer_id").notNull().references(() => user.id),
+  visitDate: date("visit_date", { mode: "string" }).notNull(),
+  location: text("location").notNull(),
+  farmerName: text("farmer_name").notNull(),
+  cap: integer("cap"),
+  feed: text("feed").notNull().default(""),
+  doc: text("doc").notNull().default(""),
+  company: text("company").notNull().default(""),
+  note: text("note").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_new_farm_visits_org_officer_date").on(t.organizationId, t.officerId, t.visitDate),
+]);
+
+export type WeeklyReportDay = { date: string; newFarm: number; oldFarm: number };
+
+// Saturday..Thursday report. Saving the same week again updates it (unique officer + week_start).
+export const weeklyReports = pgTable("weekly_reports", {
+  id: text("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  officerId: text("officer_id").notNull().references(() => user.id),
+  weekStart: date("week_start", { mode: "string" }).notNull(),
+  weekEnd: date("week_end", { mode: "string" }).notNull(),
+  days: jsonb("days").$type<WeeklyReportDay[]>().notNull(),
+  feedCondition: text("feed_condition").notNull(),
+  marketCondition: text("market_condition").notNull(),
+  docPlan: text("doc_plan").notNull(),
+  remarks: text("remarks").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  unique("uq_weekly_reports_officer_week").on(t.officerId, t.weekStart),
+]);

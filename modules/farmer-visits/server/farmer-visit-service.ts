@@ -1,15 +1,15 @@
-import { cycleLogs, cycles, farmer, farmerVisitReports, standardValues } from "@/db/schema";
+import { cycleLogs, cycles, farmer, farmerVisitReports, standardValues, user } from "@/db/schema";
 import { updateCycleFeed } from "@/modules/cycles/server/services/feed-service";
 import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
 import { calcAvgFcr, calcLiveBirds, clampStdDay, sumFeed, validateVisitDate } from "../lib/calc";
-import type { ListInput, SaveInput } from "./schemas";
+import type { Scope } from "../lib/scope";
+import type { ExportListInput, ListInput, SaveInput } from "./schemas";
 
 // db and tx are both passed as `any` elsewhere in the codebase (see cycle-service.ts).
 type Db = any;
 
-// Officers are limited to their own farmers, management sees the whole org.
-export type Scope = { orgId: string; officerId?: string };
+export type { Scope } from "../lib/scope";
 
 const scopeFilter = (scope: Scope) =>
     and(
@@ -182,9 +182,10 @@ export async function listReports(db: Db, scope: Scope, input: ListInput) {
             : [dir(farmerVisitReports.visitDate), asc(farmer.name), asc(farmerVisitReports.id)];
 
     const rows = await db
-        .select({ report: farmerVisitReports, farmerName: farmer.name, farmerLocation: farmer.location })
+        .select({ report: farmerVisitReports, farmerName: farmer.name, farmerLocation: farmer.location, officerName: user.name })
         .from(farmerVisitReports)
         .innerJoin(farmer, eq(farmerVisitReports.farmerId, farmer.id))
+        .leftJoin(user, eq(farmer.officerId, user.id))
         .where(
             and(
                 eq(farmerVisitReports.organizationId, scope.orgId),
@@ -206,8 +207,61 @@ export async function listReports(db: Db, scope: Scope, input: ListInput) {
         ...r.report,
         farmerName: r.farmerName as string,
         farmerLocation: r.farmerLocation as string | null,
+        officerName: (r.officerName as string | null) ?? null,
     }));
     return { items, nextCursor: hasMore ? input.cursor + 1 : null };
+}
+
+export const EXPORT_LIST_CAP = 5000;
+
+/**
+ * Visit reports in [dateFrom, dateTo] for Download Reports (no pagination).
+ * Capped at the LATEST 5000 by visit date (user, 2026-12-27); `truncated` says older ones were left out.
+ * Items are listReports items plus officerId, then sorted by officer name, farmer name, visit date (oldest first).
+ */
+export async function exportList(db: Db, scope: Scope, input: ExportListInput) {
+    const rows = await db
+        .select({
+            report: farmerVisitReports, farmerName: farmer.name, farmerLocation: farmer.location,
+            officerId: farmer.officerId, officerName: user.name,
+        })
+        .from(farmerVisitReports)
+        .innerJoin(farmer, eq(farmerVisitReports.farmerId, farmer.id))
+        .leftJoin(user, eq(farmer.officerId, user.id))
+        .where(
+            and(
+                eq(farmerVisitReports.organizationId, scope.orgId),
+                scope.officerId ? eq(farmer.officerId, scope.officerId) : undefined,
+                input.dateFrom ? gte(farmerVisitReports.visitDate, input.dateFrom) : undefined,
+                input.dateTo ? lte(farmerVisitReports.visitDate, input.dateTo) : undefined,
+            ),
+        )
+        // Newest first so the cap keeps the latest visits; one extra row tells us if anything was cut.
+        .orderBy(desc(farmerVisitReports.visitDate), desc(farmerVisitReports.createdAt), desc(farmerVisitReports.id))
+        .limit(EXPORT_LIST_CAP + 1);
+
+    const truncated = rows.length > EXPORT_LIST_CAP;
+    const lower = (v: string | null | undefined) => (v ?? "").toLowerCase();
+    const kept = rows.slice(0, EXPORT_LIST_CAP).sort((a: any, b: any) => {
+        // Officer name (nulls last), officerId, farmer name, farmerId, visit date asc, id.
+        const an = a.officerName == null, bn = b.officerName == null;
+        if (an !== bn) return an ? 1 : -1;
+        return lower(a.officerName).localeCompare(lower(b.officerName))
+            || String(a.officerId ?? "").localeCompare(String(b.officerId ?? ""))
+            || lower(a.farmerName).localeCompare(lower(b.farmerName))
+            || String(a.report.farmerId).localeCompare(String(b.report.farmerId))
+            || String(a.report.visitDate).localeCompare(String(b.report.visitDate))
+            || String(a.report.id).localeCompare(String(b.report.id));
+    });
+
+    const items = kept.map((r: any) => ({
+        ...r.report,
+        farmerName: r.farmerName as string,
+        farmerLocation: r.farmerLocation as string | null,
+        officerId: r.officerId as string,
+        officerName: (r.officerName as string | null) ?? null,
+    }));
+    return { items, truncated };
 }
 
 export async function cycleSummary(db: Db, scope: Scope, input: { cycleRef: string }) {

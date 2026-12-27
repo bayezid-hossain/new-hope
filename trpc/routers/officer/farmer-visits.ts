@@ -1,8 +1,8 @@
 import {
-    cycleSummary, deleteReport, getPrefill, getReport, getStandard, listReports, saveReport, type Scope,
+    cycleSummary, deleteReport, exportList, getPrefill, getReport, getStandard, listReports, saveReport, type Scope,
 } from "@/modules/farmer-visits/server/farmer-visit-service";
 import {
-    cycleSummaryInputSchema, idInputSchema, listInputSchema, prefillInputSchema, saveInputSchema, standardInputSchema,
+    cycleSummaryInputSchema, exportListInputSchema, idInputSchema, listInputSchema, prefillInputSchema, saveInputSchema, standardInputSchema,
 } from "@/modules/farmer-visits/server/schemas";
 import { createTRPCRouter, orgProProcedure } from "../../init";
 
@@ -13,6 +13,10 @@ export const officerFarmerVisitsRouter = createTRPCRouter({
     list: orgProProcedure
         .input(listInputSchema)
         .query(({ ctx, input }) => listReports(ctx.db, scopeOf(ctx, input.orgId), input)),
+
+    exportList: orgProProcedure
+        .input(exportListInputSchema)
+        .query(({ ctx, input }) => exportList(ctx.db, scopeOf(ctx, input.orgId), input)),
 
     get: orgProProcedure
         .input(idInputSchema)

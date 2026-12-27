@@ -1,4 +1,4 @@
-import { cycleHistory, cycleLogs, cycles, farmer, farmerVisitReports, member, saleEvents, saleMetrics, saleReports, stockLogs } from "@/db/schema";
+import { birdTypes, cycleHistory, cycleLogs, cycles, farmer, farmerVisitReports, member, saleEvents, saleMetrics, saleReports, stockLogs } from "@/db/schema";
 import { updateCycleFeed } from "@/modules/cycles/server/services/feed-service";
 import { TRPCError } from "@trpc/server";
 import { and, asc, count, desc, eq, ilike, ne, sql } from "drizzle-orm";
@@ -871,6 +871,11 @@ export const officerCyclesRouter = createTRPCRouter({
                     }
                 }
 
+                // 1b. Block if any sale of this cycle is in Money info (sales are deleted below)
+                const saleIds = (await tx.select({ id: saleEvents.id }).from(saleEvents).where(eq(saleEvents.historyId, input.historyId))).map((r: { id: string }) => r.id);
+                const { assertSalesNotInMoneyInfo } = await import("@/modules/money/server/sale-guard");
+                await assertSalesNotInMoneyInfo(tx, saleIds);
+
                 // 2. Move back to Cycles (Active)
                 // RESET: When reopening, we reset birdsOut/birdsRejected because we delete all sales reports.
                 const [restoredCycle] = await tx.insert(cycles).values({
@@ -1456,6 +1461,68 @@ export const officerCyclesRouter = createTRPCRouter({
                 }
 
                 return { success: true };
+            });
+        }),
+
+    updateBirdType: officerProcedure
+        .input(z.object({
+            cycleId: z.string(),
+            birdType: z.string().trim().min(1).max(50),
+        }))
+        .mutation(async ({ ctx, input }) => {
+            return await ctx.db.transaction(async (tx) => {
+                // 1. Fetch Cycle
+                const [cycle] = await tx.select().from(cycles).where(eq(cycles.id, input.cycleId)).limit(1);
+                if (!cycle) {
+                    throw new TRPCError({ code: "NOT_FOUND", message: "Cycle not found" });
+                }
+
+                // 2. Validate Access (same rules as correctAge)
+                const farmerData = await tx.query.farmer.findFirst({
+                    where: eq(farmer.id, cycle.farmerId)
+                });
+                if (!farmerData) throw new TRPCError({ code: "NOT_FOUND" });
+                if (farmerData.status !== "active") {
+                    throw new TRPCError({ code: "BAD_REQUEST", message: "Cannot edit bird type for archived farmer." });
+                }
+
+                if (ctx.user.globalRole !== "ADMIN" && farmerData.officerId !== ctx.user.id) {
+                    const membership = await tx.query.member.findFirst({
+                        where: and(
+                            eq(member.userId, ctx.user.id),
+                            eq(member.organizationId, farmerData.organizationId),
+                            eq(member.status, "ACTIVE")
+                        )
+                    });
+                    if (!membership) throw new TRPCError({ code: "FORBIDDEN" });
+                }
+
+                // 3. The value must be a known bird type (bird_types is shared by all orgs)
+                const known = await tx.query.birdTypes.findFirst({
+                    where: eq(birdTypes.name, input.birdType)
+                });
+                if (!known) {
+                    throw new TRPCError({ code: "BAD_REQUEST", message: "Unknown bird type" });
+                }
+
+                const oldType = cycle.birdType;
+                if (oldType === known.name) {
+                    return { changed: false };
+                }
+
+                await tx.update(cycles)
+                    .set({ birdType: known.name, updatedAt: new Date() })
+                    .where(eq(cycles.id, input.cycleId));
+
+                await tx.insert(cycleLogs).values({
+                    cycleId: input.cycleId,
+                    userId: ctx.user.id,
+                    type: "NOTE",
+                    valueChange: 0,
+                    note: `Bird type changed: ${oldType || "None"} → ${known.name}`
+                });
+
+                return { changed: true };
             });
         }),
 

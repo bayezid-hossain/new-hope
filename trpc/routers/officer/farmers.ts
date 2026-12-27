@@ -49,6 +49,20 @@ function calculateCycleStats(history: CycleHistoryRow[]) {
     };
 }
 
+// Farmer codes are unique among an organization's active farmers (uq_farmer_code_per_org).
+async function assertCodeFree(db: any, orgId: string, code: string | null, selfId?: string) {
+    if (!code) return;
+    const clash = await db.query.farmer.findFirst({
+        where: and(
+            eq(farmer.organizationId, orgId),
+            eq(farmer.status, "active"),
+            eq(farmer.code, code),
+            selfId ? ne(farmer.id, selfId) : undefined,
+        ),
+    });
+    if (clash) throw new TRPCError({ code: "CONFLICT", message: `Another farmer in this organization already has code ${code}` });
+}
+
 export const officerFarmersRouter = createTRPCRouter({
     // DASHBOARD: "Warehouse View" / List for Officer
     listWithStock: protectedProcedure
@@ -259,6 +273,7 @@ export const officerFarmersRouter = createTRPCRouter({
             initialStock: z.number().min(0).max(1000, "Initial stock cannot exceed 1000 bags"),
             initialStockFeedType: z.string().trim().max(50).optional(),
             location: z.string().max(200).optional().nullable(),
+            code: z.string().trim().max(40).optional().nullable(),
             mobile: z.string().regex(/^(?:\+?88)?01[3-9]\d{8}$/, "Invalid mobile number").optional().nullable()
         }))
         .mutation(async ({ ctx, input }) => {
@@ -296,8 +311,12 @@ export const officerFarmersRouter = createTRPCRouter({
                 });
             }
 
+            const newCode = input.code?.trim() || null;
+            await assertCodeFree(ctx.db, input.orgId, newCode);
+
             return await ctx.db.transaction(async (tx) => {
                 const [newFarmer] = await tx.insert(farmer).values({
+                    code: newCode,
                     name: input.name.toUpperCase(),
                     organizationId: input.orgId,
                     officerId: ctx.user.id,
@@ -344,6 +363,7 @@ export const officerFarmersRouter = createTRPCRouter({
             name: z.string().min(2).max(100),
             orgId: z.string(),
             location: z.string().max(200).optional().nullable(),
+            code: z.string().trim().max(40).optional().nullable(),
             mobile: z.string().regex(/^(?:\+?88)?01[3-9]\d{8}$/, "Invalid mobile number").optional().nullable()
         }))
         .mutation(async ({ ctx, input }) => {
@@ -380,6 +400,10 @@ export const officerFarmersRouter = createTRPCRouter({
                 }
             }
 
+            // code: undefined = leave as is; null/"" = clear.
+            const codeChange = input.code === undefined ? undefined : (input.code?.trim() || null);
+            if (codeChange !== undefined) await assertCodeFree(ctx.db, currentFarmer.organizationId, codeChange, input.id);
+
             return await ctx.db.transaction(async (tx) => {
                 const oldName = currentFarmer.name;
                 const oldLocation = currentFarmer.location;
@@ -391,6 +415,7 @@ export const officerFarmersRouter = createTRPCRouter({
                         name: newName,
                         location: newLocation,
                         mobile: input.mobile ?? null,
+                        ...(codeChange !== undefined ? { code: codeChange } : {}),
                         updatedAt: new Date()
                     })
                     .where(eq(farmer.id, input.id))

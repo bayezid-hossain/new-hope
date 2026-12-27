@@ -90,7 +90,8 @@ function main() {
                     saleEventIds = allSaleEvents.map(function (se) { return se.id; });
                     if (!(saleEventIds.length > 0)) return [3 /*break*/, 9];
                     console.log("  - Deleting ".concat(saleEventIds.length, " sale reports and events..."));
-                    return [4 /*yield*/, db_1.db.delete(schema_1.saleReports).where((0, drizzle_orm_1.inArray)(schema_1.saleReports.saleEventId, saleEventIds))];
+                    // Money info links reference sale_events with RESTRICT; clear them first
+                    return [4 /*yield*/, db_1.db.delete(schema_1.moneyEntrySales).where((0, drizzle_orm_1.inArray)(schema_1.moneyEntrySales.saleEventId, saleEventIds)).then(function () { return db_1.db.delete(schema_1.saleReports).where((0, drizzle_orm_1.inArray)(schema_1.saleReports.saleEventId, saleEventIds)); })];
                 case 7:
                     _a.sent();
                     return [4 /*yield*/, db_1.db.delete(schema_1.saleEvents).where((0, drizzle_orm_1.inArray)(schema_1.saleEvents.id, saleEventIds))];

@@ -40,10 +40,20 @@ export const listInputSchema = z.object({
     dateTo: isoDate.optional(),
     // Matches a report's cycle_id OR history_id (reports move to history when a cycle ends).
     cycleRef: z.string().optional(),
+    // Management only: narrows the list to one officer's farmers. The officer router ignores it.
+    officerId: z.string().optional(),
     sort: z.enum(["date", "farmer"]).default("date"),
     order: z.enum(["asc", "desc"]).default("desc"),
     cursor: z.number().int().min(1).default(1), // page number
     pageSize: z.number().int().min(1).max(50).default(20),
+});
+
+// Download Reports: every visit report in a date range, no pagination.
+export const exportListInputSchema = z.object({
+    dateFrom: isoDate.optional(),
+    dateTo: isoDate.optional(),
+    // Management only: narrows to one officer's farmers. The officer router ignores it.
+    officerId: z.string().optional(),
 });
 
 export const prefillInputSchema = z.object({ cycleId: z.string(), date: isoDate });
@@ -53,3 +63,4 @@ export const standardInputSchema = z.object({ age: z.number().int().min(0).max(2
 
 export type SaveInput = z.infer<typeof saveInputSchema>;
 export type ListInput = z.infer<typeof listInputSchema>;
+export type ExportListInput = z.infer<typeof exportListInputSchema>;

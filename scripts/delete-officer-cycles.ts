@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { eq, inArray, or } from "drizzle-orm";
 import { db } from "../db";
-import { cycleHistory, cycleLogs, cycles, farmer, saleEvents, saleReports, stockLogs, user } from "../db/schema";
+import { cycleHistory, cycleLogs, cycles, farmer, moneyEntrySales, saleEvents, saleReports, stockLogs, user } from "../db/schema";
 
 async function main() {
     const identifier = process.argv[2];
@@ -59,6 +59,8 @@ async function main() {
             const saleEventIds = allSaleEvents.map(se => se.id);
             if (saleEventIds.length > 0) {
                 console.log(`  - Deleting ${saleEventIds.length} sale reports and events...`);
+                // Money info links reference sale_events with RESTRICT; clear them first (admin wipe, so no guard)
+                await db.delete(moneyEntrySales).where(inArray(moneyEntrySales.saleEventId, saleEventIds));
                 await db.delete(saleReports).where(inArray(saleReports.saleEventId, saleEventIds));
                 await db.delete(saleEvents).where(inArray(saleEvents.id, saleEventIds));
             }
