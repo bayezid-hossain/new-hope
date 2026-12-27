@@ -1,4 +1,4 @@
-import { cycleLogs, cycles, farmer, farmerVisitReports, standardValues } from "@/db/schema";
+import { cycleLogs, cycles, farmer, farmerVisitReports, standardValues, user } from "@/db/schema";
 import { updateCycleFeed } from "@/modules/cycles/server/services/feed-service";
 import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
@@ -182,9 +182,10 @@ export async function listReports(db: Db, scope: Scope, input: ListInput) {
             : [dir(farmerVisitReports.visitDate), asc(farmer.name), asc(farmerVisitReports.id)];
 
     const rows = await db
-        .select({ report: farmerVisitReports, farmerName: farmer.name, farmerLocation: farmer.location })
+        .select({ report: farmerVisitReports, farmerName: farmer.name, farmerLocation: farmer.location, officerName: user.name })
         .from(farmerVisitReports)
         .innerJoin(farmer, eq(farmerVisitReports.farmerId, farmer.id))
+        .leftJoin(user, eq(farmer.officerId, user.id))
         .where(
             and(
                 eq(farmerVisitReports.organizationId, scope.orgId),
@@ -206,6 +207,7 @@ export async function listReports(db: Db, scope: Scope, input: ListInput) {
         ...r.report,
         farmerName: r.farmerName as string,
         farmerLocation: r.farmerLocation as string | null,
+        officerName: (r.officerName as string | null) ?? null,
     }));
     return { items, nextCursor: hasMore ? input.cursor + 1 : null };
 }
