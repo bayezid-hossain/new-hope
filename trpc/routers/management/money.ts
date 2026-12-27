@@ -43,4 +43,6 @@ export const managementMoneyRouter = createTRPCRouter({
         .query(({ ctx, input }) => svc.managementSummaryReport(ctx.db, input.orgId, input)),
     statement: managementProcedure.input(z.object({ farmerId: z.string(), from: z.coerce.date(), to: z.coerce.date() }))
         .query(({ ctx, input }) => svc.statement(ctx.db, orgScope(input), input)),
+    statements: managementProcedure.input(z.object({ from: z.coerce.date().optional(), to: z.coerce.date().optional(), officerId: z.string().optional().nullable() }))
+        .query(({ ctx, input }) => svc.statements(ctx.db, svc.narrowScopeToOfficer(orgScope(input), input.officerId), input)),
 });

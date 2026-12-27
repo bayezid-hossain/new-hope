@@ -4,7 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
 import { calcAvgFcr, calcLiveBirds, clampStdDay, sumFeed, validateVisitDate } from "../lib/calc";
 import type { Scope } from "../lib/scope";
-import type { ListInput, SaveInput } from "./schemas";
+import type { ExportListInput, ListInput, SaveInput } from "./schemas";
 
 // db and tx are both passed as `any` elsewhere in the codebase (see cycle-service.ts).
 type Db = any;
@@ -210,6 +210,46 @@ export async function listReports(db: Db, scope: Scope, input: ListInput) {
         officerName: (r.officerName as string | null) ?? null,
     }));
     return { items, nextCursor: hasMore ? input.cursor + 1 : null };
+}
+
+export const EXPORT_LIST_CAP = 5000;
+
+/**
+ * Every visit report in [dateFrom, dateTo] for Download Reports (no pagination, capped at 5000 rows).
+ * Items are listReports items plus officerId, sorted by officer name, farmer name, visit date (oldest first).
+ */
+export async function exportList(db: Db, scope: Scope, input: ExportListInput) {
+    const rows = await db
+        .select({
+            report: farmerVisitReports, farmerName: farmer.name, farmerLocation: farmer.location,
+            officerId: farmer.officerId, officerName: user.name,
+        })
+        .from(farmerVisitReports)
+        .innerJoin(farmer, eq(farmerVisitReports.farmerId, farmer.id))
+        .leftJoin(user, eq(farmer.officerId, user.id))
+        .where(
+            and(
+                eq(farmerVisitReports.organizationId, scope.orgId),
+                scope.officerId ? eq(farmer.officerId, scope.officerId) : undefined,
+                input.dateFrom ? gte(farmerVisitReports.visitDate, input.dateFrom) : undefined,
+                input.dateTo ? lte(farmerVisitReports.visitDate, input.dateTo) : undefined,
+            ),
+        )
+        .orderBy(
+            sql`lower(${user.name}) asc nulls last`, asc(farmer.officerId),
+            sql`lower(${farmer.name}) asc`, asc(farmer.id),
+            asc(farmerVisitReports.visitDate), asc(farmerVisitReports.id),
+        )
+        .limit(EXPORT_LIST_CAP);
+
+    const items = rows.map((r: any) => ({
+        ...r.report,
+        farmerName: r.farmerName as string,
+        farmerLocation: r.farmerLocation as string | null,
+        officerId: r.officerId as string,
+        officerName: (r.officerName as string | null) ?? null,
+    }));
+    return { items, truncated: rows.length >= EXPORT_LIST_CAP };
 }
 
 export async function cycleSummary(db: Db, scope: Scope, input: { cycleRef: string }) {

@@ -1,9 +1,9 @@
 import { TRPCError } from "@trpc/server";
 import {
-    cycleSummary, deleteReport, getPrefill, getReport, getStandard, listReports, saveReport, type Scope,
+    cycleSummary, deleteReport, exportList, getPrefill, getReport, getStandard, listReports, saveReport, type Scope,
 } from "@/modules/farmer-visits/server/farmer-visit-service";
 import {
-    cycleSummaryInputSchema, idInputSchema, listInputSchema, prefillInputSchema, saveInputSchema, standardInputSchema,
+    cycleSummaryInputSchema, exportListInputSchema, idInputSchema, listInputSchema, prefillInputSchema, saveInputSchema, standardInputSchema,
 } from "@/modules/farmer-visits/server/schemas";
 import { narrowScopeToOfficer } from "@/modules/farmer-visits/lib/scope";
 import { createTRPCRouter, managementProProcedure } from "../../init";
@@ -22,6 +22,10 @@ export const managementFarmerVisitsRouter = createTRPCRouter({
     list: managementProProcedure
         .input(listInputSchema)
         .query(({ ctx, input }) => listReports(ctx.db, narrowScopeToOfficer(scopeOf(input.orgId), input.officerId), input)),
+
+    exportList: managementProProcedure
+        .input(exportListInputSchema)
+        .query(({ ctx, input }) => exportList(ctx.db, narrowScopeToOfficer(scopeOf(input.orgId), input.officerId), input)),
 
     get: managementProProcedure
         .input(idInputSchema)
