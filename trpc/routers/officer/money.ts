@@ -28,6 +28,8 @@ export const officerMoneyRouter = createTRPCRouter({
         .mutation(({ ctx, input }) => svc.setFarmerCode(ctx.db, scopeOf(ctx, input), input)),
     branches: orgProcedure.input(z.object({ bankCode: z.string(), q: z.string().default("") }))
         .query(({ ctx, input }) => svc.branches(ctx.db, scopeOf(ctx, input), input)),
+    summaryReport: orgProcedure.input(z.object({ from: z.coerce.date().optional(), to: z.coerce.date().optional() }))
+        .query(({ ctx, input }) => svc.summaryReport(ctx.db, scopeOf(ctx, input), input)),
     statement: orgProcedure.input(z.object({ farmerId: z.string(), from: z.coerce.date(), to: z.coerce.date() }))
         .query(({ ctx, input }) => svc.statement(ctx.db, scopeOf(ctx, input), input)),
 });

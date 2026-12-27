@@ -38,6 +38,9 @@ export const managementMoneyRouter = createTRPCRouter({
         .mutation(({ ctx, input }) => { assertCanEdit(ctx as any); return svc.setFarmerCode(ctx.db, orgScope(input), input); }),
     branches: managementProcedure.input(z.object({ bankCode: z.string(), q: z.string().default("") }))
         .query(({ ctx, input }) => svc.branches(ctx.db, orgScope(input), input)),
+    // Read-only: any management access level.
+    summaryReport: managementProcedure.input(z.object({ from: z.coerce.date().optional(), to: z.coerce.date().optional(), officerId: z.string().optional().nullable() }))
+        .query(({ ctx, input }) => svc.managementSummaryReport(ctx.db, input.orgId, input)),
     statement: managementProcedure.input(z.object({ farmerId: z.string(), from: z.coerce.date(), to: z.coerce.date() }))
         .query(({ ctx, input }) => svc.statement(ctx.db, orgScope(input), input)),
 });

@@ -22,7 +22,7 @@ export const officerNewFarmVisitsRouter = createTRPCRouter({
 });
 
 export const officerWeeklyReportsRouter = createTRPCRouter({
-    list: orgProcedure.input(wrListInput).query(({ ctx, input }) => svc.wrList(ctx.db, scopeOf(ctx, input))),
+    list: orgProcedure.input(wrListInput).query(({ ctx, input }) => svc.wrList(ctx.db, scopeOf(ctx, input), input)),
     get: orgProcedure.input(idInput).query(({ ctx, input }) => svc.wrGet(ctx.db, scopeOf(ctx, input), input.id)),
     prefill: orgProcedure.input(wrPrefillInput).query(({ ctx, input }) => svc.wrPrefill(ctx.db, scopeOf(ctx, input), input)),
     save: orgProcedure.input(wrSaveInput).mutation(({ ctx, input }) => svc.wrSave(ctx.db, scopeOf(ctx, input), input)),

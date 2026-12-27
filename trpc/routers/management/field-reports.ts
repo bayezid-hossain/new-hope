@@ -11,7 +11,7 @@ export const managementNewFarmVisitsRouter = createTRPCRouter({
 });
 
 export const managementWeeklyReportsRouter = createTRPCRouter({
-    list: managementProcedure.input(wrListInput).query(({ ctx, input }) => svc.wrList(ctx.db, scopeOf(input))),
+    list: managementProcedure.input(wrListInput).query(({ ctx, input }) => svc.wrList(ctx.db, scopeOf(input), input)),
     get: managementProcedure.input(z.object({ id: z.string(), officerId: z.string().optional().nullable() }))
         .query(({ ctx, input }) => svc.wrGet(ctx.db, scopeOf(input), input.id)),
 });

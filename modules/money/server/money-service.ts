@@ -10,7 +10,7 @@ import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle
 import {
     buildStatement, canAskDoc, computeLedger, entryAmount, saleValue, type LedgerEntry, type LedgerSale,
 } from "../lib/ledger";
-import type { EntryInput, ListInput } from "./schemas";
+import { round2, type EntryInput, type ListInput } from "./schemas";
 
 export type Scope = { orgId: string; officerId?: string };
 
@@ -148,6 +148,15 @@ async function getAccount(db: any, farmerId: string) {
     return a ? { openingBalance: Number(a.openingBalance), cutoffDate: a.cutoffDate as Date } : null;
 }
 
+/** DOC price per officer, looked up once per officer. */
+const docPriceCache = (db: any, orgId: string) => {
+    const cache = new Map<string, Promise<number | null>>();
+    return (officerId: string) => {
+        if (!cache.has(officerId)) cache.set(officerId, docPriceFor(db, orgId, officerId));
+        return cache.get(officerId)!;
+    };
+};
+
 // ---------------------------------------------------------------------------------------------
 // Queries
 // ---------------------------------------------------------------------------------------------
@@ -167,11 +176,7 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
     const ids = farmers.map((f: any) => f.id as string);
     const [accounts, entries, docs] = await Promise.all([loadAccounts(db, ids), loadEntries(db, scope), runningDoc(db, ids)]);
 
-    const priceCache = new Map<string, Promise<number | null>>();
-    const priceOf = (officerId: string) => {
-        if (!priceCache.has(officerId)) priceCache.set(officerId, docPriceFor(db, scope.orgId, officerId));
-        return priceCache.get(officerId)!;
-    };
+    const priceOf = docPriceCache(db, scope.orgId);
 
     const all: (ListItem & { entryDates: Date[] })[] = [];
     for (const f of farmers) {
@@ -216,6 +221,94 @@ export async function summary(db: any, scope: Scope) {
         top: [...r.items].sort((a, b) => b.balance - a.balance).slice(0, 3).map((i) => ({ farmerId: i.farmerId, name: i.name, code: i.code, balance: i.balance })),
         advance: r.advance,
     };
+}
+
+export type SummaryReportRow = {
+    farmerId: string; code: string | null; name: string; location: string | null;
+    opening: number; sales: number; security: number; balance: number;
+    status: "Owes" | "Advance" | "Settled"; canAsk: number | null;
+};
+export type SummaryReportTotals = {
+    sales: number; security: number; balance: number; toCollect: number; advance: number; farmersOwing: number;
+};
+export type SummaryReport = { rows: SummaryReportRow[]; totals: SummaryReportTotals };
+
+const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+
+function summaryTotals(rows: SummaryReportRow[]): SummaryReportTotals {
+    const t = { sales: 0, security: 0, balance: 0, toCollect: 0, advance: 0, farmersOwing: 0 };
+    for (const r of rows) {
+        t.sales += r.sales; t.security += r.security; t.balance += r.balance;
+        if (r.balance > 0) { t.toCollect += r.balance; t.farmersOwing++; } else if (r.balance < 0) t.advance += r.balance;
+    }
+    return { ...t, sales: round2(t.sales), security: round2(t.security), balance: round2(t.balance), toCollect: round2(t.toCollect), advance: round2(t.advance) };
+}
+
+/** Summary rows for every farmer in scope, each tagged with its officer (batched: a few queries for the whole scope). */
+async function summaryRows(db: any, scope: Scope, range: { from?: Date; to?: Date }) {
+    const conds = [eq(farmer.organizationId, scope.orgId), eq(farmer.status, "active")];
+    if (scope.officerId) conds.push(eq(farmer.officerId, scope.officerId));
+    const farmers = await db.select({
+        id: farmer.id, name: farmer.name, code: farmer.code, location: farmer.location, officerId: farmer.officerId,
+    }).from(farmer).where(and(...conds));
+    const ids = farmers.map((f: any) => f.id as string);
+    const [accounts, entries] = await Promise.all([loadAccounts(db, ids), loadEntries(db, scope)]);
+    const priceOf = docPriceCache(db, scope.orgId);
+    const from = range.from ?? new Date(0);     // no from: everything is in range, opening = account opening
+    const to = range.to ?? new Date();
+
+    const rows: (SummaryReportRow & { officerId: string })[] = [];
+    for (const f of farmers) {
+        const acc = accounts.get(f.id);
+        const es = entries.get(f.id) ?? [];
+        if (!acc && es.length === 0) continue;
+        const st = buildStatement({ openingBalance: acc?.openingBalance ?? 0, entries: es, from, to });
+        let sales = 0, security = 0;
+        for (const r of st.rows) { if (r.type === "Invoice") sales += r.amount; else security -= r.amount; }
+        const balance = round2(st.closing);
+        if (!acc && st.rows.length === 0 && balance === 0) continue;
+        rows.push({
+            farmerId: f.id, code: f.code, name: f.name, location: f.location, officerId: f.officerId,
+            opening: round2(st.opening), sales: round2(sales), security: round2(security), balance,
+            status: balance > 0 ? "Owes" : balance < 0 ? "Advance" : "Settled",
+            canAsk: balance < 0 ? canAskDoc(balance, await priceOf(f.officerId)) : null,
+        });
+    }
+    return rows.sort(byName);
+}
+
+const stripOfficer = ({ officerId: _drop, ...r }: SummaryReportRow & { officerId: string }): SummaryReportRow => r;
+
+/**
+ * Money summary for [from, to] (Dhaka days): opening at the start of `from`, sales and security in range,
+ * balance at the end of `to`. Reverted entries are excluded. Farmers with no account, nothing in range
+ * and a zero balance are left out.
+ */
+export async function summaryReport(db: any, scope: Scope, range: { from?: Date; to?: Date } = {}): Promise<SummaryReport> {
+    const rows = (await summaryRows(db, scope, range)).map(stripOfficer);
+    return { rows, totals: summaryTotals(rows) };
+}
+
+/** Management: one officer's summary, or (no officerId) one block per officer with rows, sorted by officer name. */
+export async function managementSummaryReport(db: any, orgId: string, input: { from?: Date; to?: Date; officerId?: string | null } = {}) {
+    if (input.officerId) return summaryReport(db, narrowScopeToOfficer({ orgId }, input.officerId), input);
+    const all = await summaryRows(db, { orgId }, input);
+    const byOfficer = new Map<string, SummaryReportRow[]>();
+    for (const r of all) {
+        const list = byOfficer.get(r.officerId) ?? [];
+        list.push(stripOfficer(r));
+        byOfficer.set(r.officerId, list);
+    }
+    const officerIds = [...byOfficer.keys()];
+    const names = officerIds.length === 0 ? [] : await db.select({ id: user.id, name: user.name }).from(user).where(inArray(user.id, officerIds));
+    const nameOf = new Map<string, string>(names.map((u: any) => [u.id, u.name]));
+    const officers = officerIds
+        .map((officerId) => {
+            const rows = byOfficer.get(officerId)!;
+            return { officerId, officerName: nameOf.get(officerId) ?? "Unknown officer", rows, totals: summaryTotals(rows) };
+        })
+        .sort((a, b) => a.officerName.localeCompare(b.officerName, undefined, { sensitivity: "base" }));
+    return { officers };
 }
 
 export async function farmerDetail(db: any, scope: Scope, farmerId: string) {
