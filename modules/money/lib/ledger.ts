@@ -1,5 +1,5 @@
 // Pure Money info maths. No DB, no dates beyond comparison. All amounts are numbers (taka).
-export type Purpose = "broiler_sale" | "security_money";
+export type Purpose = "broiler_sale" | "security_money" | "deposit";
 
 export type LedgerSale = { saleEventId: string; saleDate: Date; kg: number; amount: number; saleType: string };
 
@@ -8,10 +8,10 @@ export type LedgerEntry = {
     purpose: Purpose;
     entryDate: Date;
     status: "active" | "reverted";
-    amount: number | null;          // security_money only
+    amount: number | null;          // security_money and deposit
     sales: LedgerSale[];            // broiler_sale only
     orderNo: string | null;
-    bankCode: string;
+    bankCode: string | null;        // null on broiler_sale entries made after the redesign
     fromBankCode: string | null;
     bankNote: string | null;
     bankCharge: number | null;
@@ -38,7 +38,7 @@ export function entryAmount(e: LedgerEntry): number {
     return e.amount ?? 0;
 }
 
-/** Effect on the balance: broiler +, security −, reverted 0. */
+/** Effect on the balance: broiler +, security and deposit −, reverted 0. */
 export function signedAmount(e: LedgerEntry): number {
     if (e.status === "reverted") return 0;
     const a = entryAmount(e);
@@ -82,7 +82,7 @@ const dhakaParts = (d: Date) => { const x = new Date(d.getTime() + DHAKA_OFFSET_
 const dhakaDayStart = (d: Date) => { const [y, m, day] = dhakaParts(d); return new Date(Date.UTC(y, m, day) - DHAKA_OFFSET_MS); };
 const dhakaDayEnd = (d: Date) => { const [y, m, day] = dhakaParts(d); return new Date(Date.UTC(y, m, day, 23, 59, 59, 999) - DHAKA_OFFSET_MS); };
 
-/** Statement for [from, to]: opening roll-up, one Invoice per sale, one Receipt per security entry. Reverted excluded. */
+/** Statement for [from, to]: opening roll-up, one Invoice per sale, one Receipt per security or deposit entry. Reverted excluded. */
 export function buildStatement(input: { openingBalance: number; entries: LedgerEntry[]; from: Date; to: Date }) {
     const from = dhakaDayStart(input.from);
     const to = dhakaDayEnd(input.to);

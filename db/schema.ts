@@ -171,6 +171,9 @@ export const member = pgTable("member", {
   // Access Level for Managers (VIEW or EDIT)
   accessLevel: text("access_level").$type<"VIEW" | "EDIT">().notNull().default("VIEW"),
 
+  // DOC rate used for "Eligible: N DOC" in Money info (advance ÷ rate).
+  canAskPrice: decimal("can_ask_price").notNull().default("50"),
+
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (t) => [
@@ -282,10 +285,10 @@ export const moneyEntries = pgTable("money_entries", {
   organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
   officerId: text("officer_id").notNull().references(() => user.id),
   farmerId: text("farmer_id").notNull().references(() => farmer.id, { onDelete: "cascade" }),
-  purpose: text("purpose").$type<"broiler_sale" | "security_money">().notNull(),
+  purpose: text("purpose").$type<"broiler_sale" | "security_money" | "deposit">().notNull(),
   entryDate: timestamp("entry_date", { withTimezone: true }).notNull(),
-  amount: decimal("amount"),                 // security_money only; broiler_sale is computed from its sales
-  bankCode: text("bank_code").notNull(),
+  amount: decimal("amount"),                 // security_money and deposit; broiler_sale is computed from its sales
+  bankCode: text("bank_code"),               // null for broiler_sale entries made after the redesign
   fromBankCode: text("from_bank_code"),
   bankNote: text("bank_note").$type<"NPSB" | "BFTN" | "EFTN" | "RTGS">(),
   bankCharge: decimal("bank_charge"),
