@@ -71,4 +71,21 @@ assert.equal(S4.opening, 0);
 const S5 = buildStatement({ openingBalance: 0, entries: [late], from: d("2027-01-05"), to: d("2027-01-06") });
 assert.equal(S5.opening, -1000);               // rolls into opening of a later period
 
+// Deposit: a receipt like security money (−), plain Receipt in the statement.
+const dep: LedgerEntry = { ...base, id: "dep", purpose: "deposit", entryDate: d("2027-01-05"), status: "active", amount: 20000, sales: [] };
+assert.equal(entryAmount(dep), 20000);
+assert.equal(signedAmount(dep), -20000);
+const depSt = buildStatement({ openingBalance: 0, entries: [dep], from: d("2027-01-01"), to: d("2027-01-31") });
+assert.equal(depSt.rows.length, 1);
+assert.equal(depSt.rows[0].type, "Receipt");
+assert.equal(depSt.rows[0].description, null);
+assert.equal(depSt.rows[0].amount, -20000);
+// Broiler sale without a bank (post-redesign entries).
+const noBank: LedgerEntry = { ...base, id: "nb", purpose: "broiler_sale", bankCode: null, entryDate: d("2027-01-06"), status: "active", amount: null, sales: [sale("s9", "2027-01-06", 100, 16000)] };
+assert.equal(signedAmount(noBank), 16000);
+// DOC eligibility at the default rate of 50.
+assert.equal(canAskDoc(-100000, 50), 2000);
+assert.equal(canAskDoc(-49, 50), 0);
+assert.equal(canAskDoc(100, 50), null);
+
 console.log("verify-money-ledger: ok");
