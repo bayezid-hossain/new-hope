@@ -8,20 +8,26 @@ export const moneyNumber = () => z.number().transform(round2);
 
 const optText = z.string().trim().max(200).optional().nullable().transform((v) => (v ? v : null));
 
-const entryCommon = {
+const entryBase = {
     entryDate: z.coerce.date(),
+    note: z.string().trim().max(1000).optional().nullable().transform((v) => (v ? v : null)),
+};
+
+const bankParts = {
     bankCode: z.string().trim().min(1).max(20),
     fromBankCode: z.string().trim().max(20).optional().nullable().transform((v) => (v ? v : null)),
     bankNote: bankNote.optional().nullable().transform((v) => v ?? null),
     bankCharge: z.number().nonnegative().optional().nullable().transform((v) => (v == null ? null : round2(v))),
     branchName: optText,
-    note: z.string().trim().max(1000).optional().nullable().transform((v) => (v ? v : null)),
 };
 
+const typedAmount = z.number().transform(round2).pipe(z.number().positive());
+
 export const entryInput = z.discriminatedUnion("purpose", [
-    z.object({ purpose: z.literal("broiler_sale"), saleEventIds: z.array(z.string()).min(1).max(200), orderNo: optText, ...entryCommon }),
-    z.object({ purpose: z.literal("security_money"), amount: z.number().transform(round2).pipe(z.number().positive()), ...entryCommon }),
-]).refine((v) => !v.fromBankCode || !!v.bankNote, { message: "Pick NPSB, BFTN, EFTN or RTGS for a From bank", path: ["bankNote"] });
+    z.object({ purpose: z.literal("broiler_sale"), saleEventIds: z.array(z.string()).min(1).max(200), orderNo: optText, ...entryBase }),
+    z.object({ purpose: z.literal("security_money"), amount: typedAmount, ...bankParts, ...entryBase }),
+    z.object({ purpose: z.literal("deposit"), amount: typedAmount, ...bankParts, ...entryBase }),
+]).refine((v) => v.purpose === "broiler_sale" || !v.fromBankCode || !!v.bankNote, { message: "Pick NPSB, BFTN, EFTN or RTGS for a From bank", path: ["bankNote"] });
 
 export type EntryInput = z.output<typeof entryInput>;
 
