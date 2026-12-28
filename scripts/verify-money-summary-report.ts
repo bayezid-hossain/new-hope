@@ -11,6 +11,7 @@ import * as fr from "../modules/field-reports/server/field-reports-service";
 import { wrSaveInput } from "../modules/field-reports/server/schemas";
 import { saleValue } from "../modules/money/lib/ledger";
 import * as svc from "../modules/money/server/money-service";
+import { entryInput } from "../modules/money/server/schemas";
 
 dotenv.config();
 const url = process.env.DATABASE_URL || "";
@@ -59,11 +60,8 @@ async function main() {
         await entry(F.id, "security_money", dhaka("2026-12-01", 0), 200);                 // Dhaka 1 Dec 00:00 → after range
         await entry(G.id, "security_money", dhaka("2026-11-20"), 5000);                   // no account: opening 0, advance
 
-        // An officer DOC price effective now (latest wins), so Can ask is computed: 5000 / 48 → 104.
-        await tx.insert(schema.pricePolicies).values({
-            organizationId: orgId, officerId, effectiveFrom: new Date(Date.now() - 60_000),
-            feedPricePerBag: "3000", docPricePerBird: "48", baseSellPrice: "150",
-        });
+        // The officer's DOC rate (member.can_ask_price) drives Can ask: 5000 / 50 → 100.
+        await svc.setCanAskPrice(tx, orgId, officerId, 50);
 
         const range = { from: dhaka("2026-11-01", 9), to: dhaka("2026-11-30", 9) };
         const r = await svc.summaryReport(tx, scope, range);
@@ -72,10 +70,10 @@ async function main() {
         assert.ok(rf && rg, "both farmers listed");
         assert.equal(r.rows.some((x) => x.farmerId === H.id), false, "farmer with nothing is omitted");
         assert.deepEqual([rf.opening, rf.sales, rf.security, rf.balance, rf.status, rf.canAsk], [700, A, 500, 200 + A, "Owes", null]);
-        const price = await svc.docPriceFor(tx, orgId, officerId);
+        const price = await svc.docRateFor(tx, orgId, officerId);
         assert.deepEqual([rg.opening, rg.sales, rg.security, rg.balance, rg.status], [0, 0, 5000, -5000, "Advance"]);
-        assert.equal(price, 48);
-        assert.equal(rg.canAsk, 104);
+        assert.equal(price, 50);
+        assert.equal(rg.canAsk, 100);
         console.log("rows:", JSON.stringify({ F: rf, G: rg, docPrice: price }));
 
         // Sorted by name, case-insensitive; totals are consistent with the rows.
@@ -115,6 +113,40 @@ async function main() {
         assert.deepEqual(on, [...on].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" })));
         assert.ok(all.officers.every((o) => o.rows.length > 0));
         console.log("management:", JSON.stringify(all.officers.map((o) => ({ officerName: o.officerName, rows: o.rows.length, totals: o.totals }))));
+
+        // ---- entry mutations: deposit and bankless broiler sale ----
+        await svc.setCanAskPrice(tx, orgId, officerId, 48);
+        // The list only counts balances of farmers with an account.
+        await tx.insert(schema.moneyAccounts).values({ farmerId: G.id, openingBalance: "0", cutoffDate: dhaka("2026-01-01"), createdBy: officerId });
+        const listed = await svc.list(tx, scope);
+        assert.equal(listed.canAskPrice, 48);
+        assert.equal(listed.items.find((x) => x.farmerId === G.id)!.canAsk, 104);
+        assert.equal((await svc.list(tx, { orgId })).canAskPrice, null);
+
+        const securityOf = async () => (await tx.select({ s: schema.farmer.securityMoney }).from(schema.farmer).where(eq(schema.farmer.id, F.id)))[0].s;
+        const rowOf = async (id: string) => (await tx.select().from(schema.moneyEntries).where(eq(schema.moneyEntries.id, id)))[0];
+        const before = await securityOf();
+        const depInput = (amount: number) => entryInput.parse({ purpose: "deposit", entryDate: dhaka("2026-12-02").toISOString(), amount, bankCode: "DBBL" });
+        const dep = (await svc.createEntry(tx, scope, officerId, F.id, depInput(400))) as { id: string };
+        await svc.updateEntry(tx, scope, officerId, dep.id, depInput(450));
+        assert.equal((await rowOf(dep.id)).amount, "450");
+        await svc.revertEntry(tx, scope, officerId, dep.id, "smoke");
+        assert.equal(await securityOf(), before, "deposit never touches security money");
+
+        // Old broiler entry keeps its bank data on edit.
+        const saleInput = entryInput.parse({ purpose: "broiler_sale", entryDate: dhaka("2026-11-10").toISOString(), saleEventIds: [sale.id], orderNo: "SO-EDIT" });
+        const edited = (await svc.updateEntry(tx, scope, officerId, b.id, saleInput)) as { changed: string[] };
+        assert.equal(edited.changed.includes("Bank changed"), false);
+        assert.equal((await rowOf(b.id)).bankCode, "DBBL");
+        // A new one stores no bank. The service checks ownership, so hand the sale's cycle to F first.
+        const [ev] = await tx.select({ cycleId: schema.saleEvents.cycleId, historyId: schema.saleEvents.historyId })
+            .from(schema.saleEvents).where(eq(schema.saleEvents.id, sale.id));
+        if (ev.cycleId) await tx.update(schema.cycles).set({ farmerId: F.id }).where(eq(schema.cycles.id, ev.cycleId));
+        if (ev.historyId) await tx.update(schema.cycleHistory).set({ farmerId: F.id, status: "archived" }).where(eq(schema.cycleHistory.id, ev.historyId));
+        await svc.revertEntry(tx, scope, officerId, b.id, "smoke");
+        const fresh = (await svc.createEntry(tx, scope, officerId, F.id, saleInput)) as { id: string };
+        assert.equal((await rowOf(fresh.id)).bankCode, null);
+        console.log("deposit and bankless broiler sale mutations ok");
 
         // ---- weekly reports: weekStart filter ----
         const frScope: fr.Scope = { orgId, officerId };

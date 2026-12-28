@@ -2,11 +2,10 @@
 // Officer routes pin officerId to the caller; management routes leave it unset (org-wide) or narrow it.
 import {
     bankBranches, cycleHistory, cycles, farmer, farmerSecurityMoneyLogs, moneyAccountLogs, moneyAccounts,
-    moneyEntries, moneyEntryLogs, moneyEntrySales, pricePolicies, saleEvents, saleReports, user,
+    member, moneyEntries, moneyEntryLogs, moneyEntrySales, saleEvents, saleReports, user,
 } from "@/db/schema";
-import { pickPolicy } from "@/modules/pricing/lib/pick-policy";
 import { TRPCError } from "@trpc/server";
-import { and, asc, desc, eq, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, ne, or, sql } from "drizzle-orm";
 import {
     buildStatement, canAskDoc, computeLedger, entryAmount, saleValue, type LedgerEntry, type LedgerSale, type StatementRow,
 } from "../lib/ledger";
@@ -115,14 +114,12 @@ export async function loadEntries(db: any, farmers: string[] | Scope): Promise<M
     return out;
 }
 
-/** Current DOC price for an officer (officer override, else org default), or null. */
-export async function docPriceFor(db: any, orgId: string, officerId: string): Promise<number | null> {
-    const rows = await db.select().from(pricePolicies).where(and(
-        eq(pricePolicies.organizationId, orgId),
-        or(isNull(pricePolicies.officerId), eq(pricePolicies.officerId, officerId)),
-    ));
-    const p = pickPolicy(rows, officerId, new Date());
-    return p ? Number(p.docPricePerBird) : null;
+/** The officer's DOC rate for "Eligible: N DOC" (member.can_ask_price, default 50). */
+export async function docRateFor(db: any, orgId: string, officerId: string): Promise<number> {
+    const [m] = await db.select({ p: member.canAskPrice }).from(member)
+        .where(and(eq(member.organizationId, orgId), eq(member.userId, officerId))).limit(1);
+    const v = m ? Number(m.p) : 50;
+    return v > 0 ? v : 50;
 }
 
 /** Running DOC per farmer (sum of doc on active cycles). */
@@ -148,11 +145,11 @@ async function getAccount(db: any, farmerId: string) {
     return a ? { openingBalance: Number(a.openingBalance), cutoffDate: a.cutoffDate as Date } : null;
 }
 
-/** DOC price per officer, looked up once per officer. */
-const docPriceCache = (db: any, orgId: string) => {
-    const cache = new Map<string, Promise<number | null>>();
+/** DOC rate per officer, looked up once per officer. */
+const docRateCache = (db: any, orgId: string) => {
+    const cache = new Map<string, Promise<number>>();
     return (officerId: string) => {
-        if (!cache.has(officerId)) cache.set(officerId, docPriceFor(db, orgId, officerId));
+        if (!cache.has(officerId)) cache.set(officerId, docRateFor(db, orgId, officerId));
         return cache.get(officerId)!;
     };
 };
@@ -176,7 +173,7 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
     const ids = farmers.map((f: any) => f.id as string);
     const [accounts, entries, docs] = await Promise.all([loadAccounts(db, ids), loadEntries(db, scope), runningDoc(db, ids)]);
 
-    const priceOf = docPriceCache(db, scope.orgId);
+    const priceOf = docRateCache(db, scope.orgId);
 
     const all: (ListItem & { entryDates: Date[] })[] = [];
     for (const f of farmers) {
@@ -209,7 +206,8 @@ export async function list(db: any, scope: Scope, input: Partial<ListInput> = {}
         .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }))
         .map(({ entryDates: _drop, ...rest }) => rest);
 
-    return { items, toCollect, advance };
+    const canAskPrice = scope.officerId ? await docRateFor(db, scope.orgId, scope.officerId) : null;
+    return { items, toCollect, advance, canAskPrice };
 }
 
 /** Dashboard alert: farmers with a positive balance. */
@@ -267,7 +265,7 @@ async function officerNames(db: any, officerIds: string[]) {
 
 async function summaryRows(db: any, scope: Scope, range: { from?: Date; to?: Date }) {
     const { farmers, accounts, entries } = await loadScopeLedgers(db, scope);
-    const priceOf = docPriceCache(db, scope.orgId);
+    const priceOf = docRateCache(db, scope.orgId);
     const from = range.from ?? new Date(0);     // no from: everything is in range, opening = account opening
     const to = range.to ?? new Date();
 
@@ -370,7 +368,7 @@ export async function statements(db: any, scope: Scope, range: { from?: Date; to
 export async function farmerDetail(db: any, scope: Scope, farmerId: string) {
     const f = await getScopedFarmer(db, scope, farmerId);
     const [account, entriesMap, docs, docPrice] = await Promise.all([
-        getAccount(db, farmerId), loadEntries(db, [farmerId]), runningDoc(db, [farmerId]), docPriceFor(db, scope.orgId, f.officerId),
+        getAccount(db, farmerId), loadEntries(db, [farmerId]), runningDoc(db, [farmerId]), docRateFor(db, scope.orgId, f.officerId),
     ]);
     const entries = entriesMap.get(farmerId) ?? [];
     const ledger = computeLedger(account?.openingBalance ?? 0, entries);
@@ -583,10 +581,13 @@ async function assertSalesUsable(tx: any, farmerId: string, saleEventIds: string
     if (taken) throw new TRPCError({ code: "CONFLICT", message: SALE_CONFLICT });
 }
 
-const bankFields = (i: EntryInput) => ({
-    bankCode: i.bankCode, fromBankCode: i.fromBankCode, bankNote: i.bankNote,
-    bankCharge: i.bankCharge == null ? null : String(i.bankCharge), branchName: i.branchName, note: i.note,
-});
+/** Bank columns for deposit and security money; a broiler sale stores none (null). */
+const bankFields = (i: EntryInput) => i.purpose === "broiler_sale"
+    ? { bankCode: null, fromBankCode: null, bankNote: null, bankCharge: null, branchName: null, note: i.note }
+    : {
+        bankCode: i.bankCode, fromBankCode: i.fromBankCode, bankNote: i.bankNote,
+        bankCharge: i.bankCharge == null ? null : String(i.bankCharge), branchName: i.branchName, note: i.note,
+    };
 
 /** Runs a transaction, turning a race on the active-sale unique index into CONFLICT. */
 async function withSaleConflict<T>(fn: () => Promise<T>): Promise<T> {
@@ -618,9 +619,11 @@ export async function createEntry(db: any, scope: Scope, userId: string, farmerI
         } else {
             const [row] = await tx.insert(moneyEntries).values({ ...base, amount: String(input.amount), orderNo: null }).returning({ id: moneyEntries.id });
             id = row.id;
-            await adjustSecurity(tx, farmerId, { add: String(input.amount) }, userId, "Money info entry");
+            if (input.purpose === "security_money") {
+                await adjustSecurity(tx, farmerId, { add: String(input.amount) }, userId, "Money info entry");
+            }
+            await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
         }
-        await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
         await tx.insert(moneyEntryLogs).values({ entryId: id, kind: "Created", changedBy: userId });
         return { id };
     }));
@@ -645,7 +648,10 @@ export async function updateEntry(db: any, scope: Scope, userId: string, entryId
         if (input.purpose !== e.purpose) throw new TRPCError({ code: "BAD_REQUEST", message: "Purpose can't be changed" });
 
         const kinds: string[] = [];
-        const set: Record<string, unknown> = { entryDate: input.entryDate, ...bankFields(input), updatedAt: new Date() };
+        // A broiler sale edit leaves the bank columns alone, so older entries keep their bank data.
+        const set: Record<string, unknown> = input.purpose === "broiler_sale"
+            ? { entryDate: input.entryDate, note: input.note, updatedAt: new Date() }
+            : { entryDate: input.entryDate, ...bankFields(input), updatedAt: new Date() };
 
         if (input.purpose === "broiler_sale") {
             const saleIds = [...new Set(input.saleEventIds)];
@@ -664,18 +670,22 @@ export async function updateEntry(db: any, scope: Scope, userId: string, entryId
             const oldAmount = Number(e.amount ?? 0);
             if (input.amount !== oldAmount) {
                 set.amount = String(input.amount);
-                await adjustSecurity(tx, e.farmerId, { add: String(input.amount), sub: e.amount }, userId, "Money info entry edited");
+                if (input.purpose === "security_money") {
+                    await adjustSecurity(tx, e.farmerId, { add: String(input.amount), sub: e.amount }, userId, "Money info entry edited");
+                }
                 kinds.push("Amount changed");
             }
         }
 
         if (new Date(e.entryDate).getTime() !== input.entryDate.getTime()) kinds.push("Date changed");
-        if (e.bankCode !== input.bankCode || (e.fromBankCode ?? null) !== input.fromBankCode || (e.bankNote ?? null) !== input.bankNote
-            || !sameNum(e.bankCharge, input.bankCharge) || (e.branchName ?? null) !== input.branchName) kinds.push("Bank changed");
+        if (input.purpose !== "broiler_sale") {
+            if (e.bankCode !== input.bankCode || (e.fromBankCode ?? null) !== input.fromBankCode || (e.bankNote ?? null) !== input.bankNote
+                || !sameNum(e.bankCharge, input.bankCharge) || (e.branchName ?? null) !== input.branchName) kinds.push("Bank changed");
+        }
         if ((e.note ?? null) !== input.note) kinds.push("Note changed");
 
         await tx.update(moneyEntries).set(set).where(eq(moneyEntries.id, entryId));
-        await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
+        if (input.purpose !== "broiler_sale") await rememberBranch(tx, scope.orgId, input.bankCode, input.branchName);
         if (kinds.length > 0) await tx.insert(moneyEntryLogs).values(kinds.map((kind) => ({ entryId, kind, changedBy: userId })));
         return { id: entryId, changed: kinds };
     }));
@@ -714,4 +724,13 @@ export async function setFarmerCode(db: any, scope: Scope, input: { farmerId: st
         throw err;
     }
     return { farmerId: input.farmerId, code };
+}
+
+/** Sets the caller's own DOC rate in this org. */
+export async function setCanAskPrice(db: any, orgId: string, userId: string, price: number) {
+    if (!(price > 0) || price > 100000) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a rate above 0" });
+    const rows = await db.update(member).set({ canAskPrice: String(round2(price)), updatedAt: new Date() })
+        .where(and(eq(member.organizationId, orgId), eq(member.userId, userId))).returning({ id: member.id });
+    if (rows.length === 0) throw new TRPCError({ code: "NOT_FOUND", message: "Membership not found" });
+    return { price: round2(price) };
 }

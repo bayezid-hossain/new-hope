@@ -34,4 +34,6 @@ export const officerMoneyRouter = createTRPCRouter({
         .query(({ ctx, input }) => svc.statement(ctx.db, scopeOf(ctx, input), input)),
     statements: orgProProcedure.input(z.object({ from: z.coerce.date().optional(), to: z.coerce.date().optional() }))
         .query(({ ctx, input }) => svc.statements(ctx.db, scopeOf(ctx, input), input)),
+    setCanAskPrice: orgProProcedure.input(z.object({ price: z.number().positive().max(100000) }))
+        .mutation(({ ctx, input }) => svc.setCanAskPrice(ctx.db, input.orgId, ctx.user.id, input.price)),
 });
